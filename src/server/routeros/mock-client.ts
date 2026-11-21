@@ -1,3 +1,4 @@
+import type { PppSecret } from "@/lib/vpn-protocols";
 import { randomUUID } from "node:crypto";
 import { generateWireGuardKeys } from "../wireguard";
 import type { CreateRemoteInterface,CreateRemotePeer,CreateRemoteSimpleQueue,RemoteAddress,RemoteFilterRule,RemoteMangleRule,RemoteNatRule,RemoteQueueTree,RemoteRoute,RemoteSimpleQueue,RemoteWireGuardInterface,RemoteWireGuardPeer,RouterClock,RouterFacts,RouterOsClient,UpdateRemoteInterface,UpdateRemotePeer,UpdateRemoteSimpleQueue } from "./types";
@@ -7,7 +8,15 @@ const interfaces:RemoteWireGuardInterface[]=[{id:"*1",name:"wg-demo",listenPort:
 const peers:RemoteWireGuardPeer[]=[];
 const simpleQueues:RemoteSimpleQueue[]=[];
 export function setMockPeerTraffic(id:string,rxBytes:bigint,txBytes:bigint,lastHandshakeAt:Date|null=new Date()){const peer=peers.find(item=>item.id===id);if(!peer)throw new Error("no such item");peer.rxBytes=rxBytes;peer.txBytes=txBytes;peer.lastHandshakeAt=lastHandshakeAt;peer.lastHandshakeRaw=lastHandshakeAt?"1s":null;peer.lastHandshakeParseValid=true}
+const pppSecrets: Record<string,string>[] = [];
 export class MockRouterOsClient implements RouterOsClient{
+ async pppServerSettings(){return [{enabled:"yes"}];}
+ async pppProfiles(){return ["default-encryption"];}
+ listPppSecrets() {return Promise.resolve(structuredClone(pppSecrets));}
+ async createPppSecret({name,comment,service,profile}: PppSecret) {if(pppSecrets.some(row=>row.name===name)) throw Error("Already exists"); pppSecrets.push({".id":randomUUID(),name,comment,service,profile});}
+ async listPppSessions():Promise<Record<string,string>[]>{return [];}
+ async disconnectPppSession(id:string){void id;}
+ async deletePppSecret(id: string) {const i=pppSecrets.findIndex(row=>row[".id"]===id);if(i>=0)pppSecrets.splice(i,1);}
  async testConnection():Promise<RouterFacts>{return{identity:"Demo MikroTik",version:"7.21.1 (stable)",architecture:"arm64",boardName:"RB5009UG+S+",uptime:"2d4h12m",wireguardSupported:true}}
  async getClock():Promise<RouterClock>{const now=new Date();return{date:now.toISOString().slice(0,10),time:now.toISOString().slice(11,19),timeZoneName:"UTC"}}
  async getInterfaces(){return structuredClone(interfaces)}async getPeers(){return peers.map(p=>({...p}))}async getAddresses():Promise<RemoteAddress[]>{return[{id:"*A",interfaceName:"wg-demo",address:"10.44.0.1/24",disabled:false}]}async getRoutes():Promise<RemoteRoute[]>{return[]}async getNatRules():Promise<RemoteNatRule[]>{return[]}

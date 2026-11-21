@@ -43,6 +43,12 @@ async function main(){
     const routers=await db.query<RouterSecrets>("SELECT id,username_encrypted,password_encrypted FROM routers ORDER BY id FOR UPDATE");
     const peers=await db.query<PeerSecrets>("SELECT id,private_key_encrypted,preshared_key_encrypted,qr_png_encrypted,qr_svg_encrypted FROM peers ORDER BY id FOR UPDATE");
     let valuesRotated=0;
+    const grants=await db.query<{id:string;secret_encrypted:string}>("SELECT id,secret_encrypted FROM vpn_grants ORDER BY id FOR UPDATE");
+    for (const grant of grants.rows) {
+      const rotated=rotateValue(grant.secret_encrypted,"VPN credential "+grant.id);
+      await db.query("UPDATE vpn_grants SET secret_encrypted=$2 WHERE id=$1",[grant.id,rotated.value]);
+      valuesRotated+=Number(rotated.rotated);
+    }
     for(const router of routers.rows)valuesRotated+=await rotateRouter(db,router);
     for(const peer of peers.rows)valuesRotated+=await rotatePeer(db,peer);
     await db.query(`INSERT INTO audit_logs(username,action,result,details) VALUES('system','application_encryption_key_rotated','success',$1)`,[JSON.stringify({routers:routers.rowCount??0,peers:peers.rowCount??0,valuesRotated})]);

@@ -64,7 +64,7 @@ export default async function PeersPage({searchParams}:{searchParams:Promise<Rec
   });
   const total=Number(peers.rows[0]?.total_count||0);const pages=Math.ceil(total/limit);const tableQuery=new URLSearchParams(Object.fromEntries(Object.entries(p).filter(([key,value])=>Boolean(value)&&!["sort","page","create","bulk"].includes(key))) as Record<string,string>).toString();
   return <>
-    <PageHeader title="WireGuard Peers" description="Search, provision, reconcile, account for, and enforce traffic quotas across every peer." actions={<><Link href="/peers?bulk=1" className="button"><UsersRound/>Bulk create</Link><Link href="/peers?create=1" className="button button-primary"><Plus/>Create peer</Link></>}/>
+    <PageHeader title="WireGuard Peers" description="Search, provision, reconcile, account for, and enforce traffic quotas across every peer." actions={<><Link href="/peers?bulk=1" className="button"><UsersRound/>Bulk create</Link><Link href="/peers?create=1" className="button button-primary"><Plus/>Create VPN user</Link></>}/>
     <section className="card"><form className="table-toolbar" method="get"><div className="search"><Search/><input name="q" defaultValue={q} placeholder="Search name, comment, IP, key, router…" aria-label="Search peers"/></div>
       <select name="router" defaultValue={routerId} aria-label="Filter by router"><option value="">All routers</option>{routers.rows.map(row=><option key={row.id} value={row.id}>{row.name}</option>)}</select>
       <select name="interface" defaultValue={interfaceId} aria-label="Filter by interface"><option value="">All interfaces</option>{interfaces.rows.map(row=><option key={row.id} value={row.id}>{row.router_name} / {row.name}</option>)}</select>
@@ -77,7 +77,7 @@ export default async function PeersPage({searchParams}:{searchParams:Promise<Rec
     </form>
     {rows.length
       ? <PeerTable rows={rows} sort={sort} queryString={tableQuery}/>
-      : <EmptyState icon={Waypoints} title="No peers match" message="Change the filters, synchronize a router to import existing peers, or create a managed peer." action={<Link className="button button-primary" href="/peers?create=1">Create peer</Link>}/>
+      : <EmptyState icon={Waypoints} title="No peers match" message="Change the filters, synchronize a router to import existing peers, or create a managed peer." action={<Link className="button button-primary" href="/peers?create=1">Create VPN user</Link>}/>
     }
     {pages>1&&<div className="table-toolbar" style={{justifyContent:"flex-end"}}><span className="cell-sub">Page {page} of {pages} · {total} peers</span>{page>1&&<a className="button button-small" href={`/peers?${new URLSearchParams({...Object.fromEntries(Object.entries(p).filter(([,value])=>value)),page:String(page-1)} as Record<string,string>)}`}>Previous</a>}{page<pages&&<a className="button button-small" href={`/peers?${new URLSearchParams({...Object.fromEntries(Object.entries(p).filter(([,value])=>value)),page:String(page+1)} as Record<string,string>)}`}>Next</a>}</div>}
     </section>

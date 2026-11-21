@@ -1,10 +1,13 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { LoaderCircle, Save, X } from "lucide-react";
 import { api } from "@/lib/client-api";
 
+import { extraProtocols, isPpp, protocolLabels, type AccessProtocol } from "@/lib/vpn-protocols";
+
+type Capabilities = {services: AccessProtocol[]; profiles: string[]; pppReachable: boolean};
 type RouterOption = { id: string; name: string; defaultInterfaceId:string|null;defaultPoolId:string|null;defaultDns:string|null;defaultAllowedIps:string|null;defaultEndpoint:string|null;defaultMtu:number|null;defaultKeepalive:number|null;defaultQuotaBytes:string|null;defaultQuotaPeriod:string|null;defaultBandwidthMode:"global"|"unlimited"|"custom";defaultDownloadBps:string|null;defaultUploadBps:string|null;defaultExpirationDays:number|null };
 type InterfaceOption = { id: string; name: string; routerId: string; routerName: string; addresses: string[] };
 type PoolOption = {
@@ -19,6 +22,18 @@ type GlobalBandwidth={mode:"unlimited"|"custom";downloadBps:string|null;uploadBp
 export function PeerCreateDialog({ routers, interfaces, pools, profiles, bandwidthProfiles, globalBandwidth }: { routers: RouterOption[]; interfaces: InterfaceOption[]; pools: PoolOption[];profiles:ProfileOption[];bandwidthProfiles:BandwidthProfileOption[];globalBandwidth:GlobalBandwidth }) {
   const router = useRouter();
   const [routerId, setRouterId] = useState(routers[0]?.id || "");
+  const requestId = useRef("");
+  const [wireguard,setWireguard]=useState(true);
+  const [extra,setExtra]=useState<AccessProtocol[]>([]);
+  const [caps,setCaps]=useState<Capabilities | null>(null);
+  const [capError,setCapError]=useState("");
+  useEffect(()=>{
+    let active=true;
+    setCaps(null);setCapError("");setExtra([]);
+    if(routerId) api<Capabilities>("/api/vpn-access?router="+routerId).then(value=>{if(active)setCaps(value);})
+      .catch(()=>{if(active)setCapError("Service discovery failed. Check router connectivity.");});
+    return ()=>{active=false;};
+  },[routerId]);
   const interfaceOptions = useMemo(() => interfaces.filter((item) => item.routerId === routerId), [interfaces, routerId]);
   const [interfaceId, setInterfaceId] = useState(interfaces.find(item=>item.id===routers[0]?.defaultInterfaceId)?.id||interfaceOptions[0]?.id || "");
   const poolOptions = useMemo(() => pools.filter((item) => item.interfaceId === interfaceId && item.enabled), [pools, interfaceId]);
@@ -50,13 +65,19 @@ export function PeerCreateDialog({ routers, interfaces, pools, profiles, bandwid
 
   return <div className="dialog-backdrop" onMouseDown={(event) => { if (event.currentTarget === event.target) close(); }}>
     <section className="dialog dialog-wide" role="dialog" aria-modal="true" aria-labelledby="new-peer-title">
-      <header className="dialog-header"><div><h2 id="new-peer-title">Create WireGuard peer</h2><p>Address allocation is locked in PostgreSQL, rechecked on MikroTik, then committed with the peer.</p></div><button className="button button-ghost icon-button" type="button" onClick={close} aria-label="Close peer form"><X /></button></header>
+      <header className="dialog-header"><div><h2 id="new-peer-title">Create VPN user</h2><p>Choose the services this subscriber can use.</p></div><button className="button button-ghost icon-button" type="button" onClick={close} aria-label="Close peer form"><X /></button></header>
       <form onSubmit={async (event) => {
         event.preventDefault(); setLoading(true); setError("");
         const form = new FormData(event.currentTarget);
         try {
+          requestId.current ||= crypto.randomUUID ? crypto.randomUUID() : localRequestId();
+          if (extra.length) {
+            await api("/api/vpn-access",{method:"POST",body:JSON.stringify({action:"create",requestId:requestId.current,routerId,
+              name:form.get("name"),protocols:extra,profile:form.get("pppProfile") || "default-encryption"})});
+          }
+          if (!wireguard) { router.push("/vpn-access");router.refresh();return; }
           const result = await api<{ id: string }>("/api/peers", { method: "POST", body: JSON.stringify({
-            routerId, interfaceId, poolId: pool?.id, assignmentMode,
+            requestId:requestId.current,routerId, interfaceId, poolId: pool?.id, assignmentMode,
             requestedIp: assignmentMode === "manual" ? form.get("requestedIp") : undefined,
             name: form.get("name"), description: form.get("description"), clientAllowedIps: form.get("clientAllowedIps"),
             dnsServer: form.get("dnsServer"), persistentKeepalive: Number(form.get("persistentKeepalive")), mtu: Number(form.get("mtu")),
@@ -68,20 +89,33 @@ export function PeerCreateDialog({ routers, interfaces, pools, profiles, bandwid
             profileId:profileId||null,bandwidthMode,downloadLimitMbps:bandwidthMode==="custom"?Number(downloadMbps):null,uploadLimitMbps:bandwidthMode==="custom"?Number(uploadMbps):null,
             burstDownloadMbps:form.get("burstDownloadMbps")?Number(form.get("burstDownloadMbps")):null,burstUploadMbps:form.get("burstUploadMbps")?Number(form.get("burstUploadMbps")):null,burstTimeSeconds:form.get("burstTimeSeconds")?Number(form.get("burstTimeSeconds")):null,
           }) });
-          router.push(`/peers/${result.id}`); router.refresh();
-        } catch (caught) { setError(caught instanceof Error ? caught.message : "Create failed"); }
+          router.push(extra.length ? "/vpn-access" : `/peers/${result.id}`); router.refresh();
+        } catch (caught) { setError((caught instanceof Error ? caught.message : "Create failed") + (extra.length ? " Review VPN access for any saved services before retrying." : "")); }
         finally { setLoading(false); }
       }}>
         <div className="dialog-body form">
           <fieldset className="form-section"><legend>User</legend><div className="form-grid">
+            <div className="form-group"><label className="label" htmlFor="peer-router">Router</label><select id="peer-router" className="field" value={routerId} onChange={(event) => { setRouterId(event.target.value); chooseInterface(event.target.value); }}>{routers.map((item) => <option value={item.id} key={item.id}>{item.name}</option>)}</select></div>
             <Field name="name" label="Name" placeholder="Example User" />
-            <div className="form-group span-2"><label className="label" htmlFor="peer-comment">Comment <span className="hint">(optional)</span></label><textarea id="peer-comment" className="field" name="description" rows={2} maxLength={500} placeholder="Sample subscriber device" /><div className="hint">Stored locally and synchronized to the MikroTik peer comment.</div></div>
+            <fieldset className="span-2 choice-group"><legend>Available services</legend>
+              <label><input type="checkbox" checked={wireguard} onChange={e=>setWireguard(e.target.checked)}/>WireGuard</label>
+              {extraProtocols.map(p=><label key={p}><input type="checkbox" disabled={!caps?.services.includes(p)} checked={extra.includes(p)}
+                onChange={e=>setExtra(e.target.checked ? [...extra,p] : extra.filter(item=>item!==p))}/>{protocolLabels[p]}</label>)}
+            </fieldset>
+            <p className="hint span-2" role="status">{capError || (!caps ? "Checking router services…" :
+              !caps.pppReachable ? "PPP discovery failed. Check the router API permissions." :
+              "PPP options follow the enabled RouterOS servers. Pair a proxy under VPN access for VLESS and VMess.")}</p>
+            {extra.some(isPpp) && <label className="form-group"><span className="label">RouterOS PPP profile</span>
+              <select name="pppProfile" className="field" defaultValue={caps?.profiles.includes("default-encryption")?"default-encryption":caps?.profiles[0]} required>
+                {caps?.profiles.map(p=><option key={p}>{p}</option>)}</select></label>}
+            {wireguard && <div className="form-group span-2"><label className="label" htmlFor="peer-comment">Comment <span className="hint">(optional)</span></label><textarea id="peer-comment" className="field" name="description" rows={2} maxLength={500} placeholder="Sample subscriber device" /><div className="hint">Stored locally and synchronized to the MikroTik peer comment.</div></div>}
           </div></fieldset>
 
+          {wireguard && <>
+          {extra.length>0 && <p className="hint">The pool, quota, bandwidth and expiration below apply to WireGuard. Manage other services individually under VPN access.</p>}
           <fieldset className="form-section"><legend>Profile</legend><div className="form-grid"><div className="form-group span-2"><label className="label" htmlFor="peer-profile">User profile</label><select id="peer-profile" className="field" value={profileId} onChange={event=>chooseProfile(event.target.value)}><option value="">No profile · use router and global defaults</option>{profiles.map(profile=><option value={profile.id} key={profile.id}>{profile.name}</option>)}</select>{selectedProfile&&<div className="hint">{selectedProfile.description||"Reusable subscriber defaults"}. Every field remains overridable.</div>}</div></div></fieldset>
 
           <fieldset className="form-section"><legend>Router and IP assignment</legend><div className="form-grid">
-            <div className="form-group"><label className="label" htmlFor="peer-router">Router</label><select id="peer-router" className="field" value={routerId} onChange={(event) => { setRouterId(event.target.value); chooseInterface(event.target.value); }}>{routers.map((item) => <option value={item.id} key={item.id}>{item.name}</option>)}</select></div>
             <div className="form-group"><label className="label" htmlFor="peer-interface">WireGuard interface</label><select id="peer-interface" className="field" value={interfaceId} onChange={(event) => { setInterfaceId(event.target.value); setPoolId(pools.find((item) => item.interfaceId === event.target.value && item.enabled)?.id || ""); }}>{interfaceOptions.map((item) => <option value={item.id} key={item.id}>{item.name}{item.addresses.length ? ` · ${item.addresses.join(", ")}` : ""}</option>)}</select></div>
             <div className="form-group span-2"><label className="label" htmlFor="peer-pool">WireGuard pool</label><select id="peer-pool" className="field" value={pool?.id || ""} onChange={(event) => setPoolId(event.target.value)} required>{poolOptions.map((item) => <option value={item.id} key={item.id}>{item.name} · {item.available}/{item.total} available</option>)}</select>{pool ? <div className="pool-preview"><div><strong>{pool.name}</strong><span className="mono">{pool.network} · {pool.startIp} – {pool.endIp}</span></div><div><strong>{pool.available} / {pool.total}</strong><span>Available · {pool.total-pool.available} used or reserved</span></div><div><strong className="mono">{pool.nextIp || "None"}</strong><span>Estimated next IP</span></div></div> : <div className="form-message form-message-error">Create or enable a WireGuard pool for this interface before provisioning a peer.</div>}</div>
             <fieldset className="form-group span-2 choice-group"><legend>IP assignment</legend><label><input type="radio" name="assignmentMode" value="automatic" checked={assignmentMode === "automatic"} onChange={() => setAssignmentMode("automatic")} />Automatic from pool</label><label><input type="radio" name="assignmentMode" value="manual" checked={assignmentMode === "manual"} onChange={() => setAssignmentMode("manual")} />Manual</label></fieldset>
@@ -113,9 +147,10 @@ export function PeerCreateDialog({ routers, interfaces, pools, profiles, bandwid
             </div>
           </details>
           <section className="effective-preview" aria-label="Effective configuration"><h3>Effective configuration</h3><dl><div><dt>IP</dt><dd className="mono">{assignmentMode==="manual"?"Manual address entered above":pool?.nextIp||"No address available"}</dd></div><div><dt>Endpoint</dt><dd className="mono">{selectedRouter?.defaultEndpoint||pool?.endpoint||"Router endpoint"}</dd></div><div><dt>Bandwidth</dt><dd>{effectiveBandwidth.label}<span>{effectiveBandwidth.source}</span></dd></div><div><dt>Traffic limit</dt><dd>{quotaEnabled?"Custom quota":"Unlimited"}</dd></div><div><dt>Expiration</dt><dd>{expirationMode==="date"?"Selected date":"Never"}</dd></div></dl></section>
+          </>}
           {error && <div className="form-message form-message-error" role="alert">{error}</div>}
         </div>
-        <footer className="dialog-footer"><button type="button" className="button" onClick={close}>Cancel</button><button className="button button-primary" disabled={loading || !pool}>{loading ? <LoaderCircle className="spin" /> : <Save />}{loading ? "Creating and verifying…" : "Create peer"}</button></footer>
+        <footer className="dialog-footer"><button type="button" className="button" onClick={close}>Cancel</button><button className="button button-primary" disabled={loading || !routerId || (wireguard ? !pool : !extra.length)}>{loading ? <LoaderCircle className="spin" /> : <Save />}{loading ? "Creating and verifying…" : "Create user"}</button></footer>
       </form>
     </section>
   </div>;
@@ -127,4 +162,11 @@ function bytesToGb(value:string|null|undefined){return value?String(Number(value
 function Field({ name, label, value = "", placeholder, type = "text", mono = false, optional = false }: { name: string; label: string; value?: string; placeholder?: string; type?: string; mono?: boolean; optional?: boolean }) {
   const id = `peer-${name}`;
   return <div className="form-group"><label className="label" htmlFor={id}>{label}{optional && <span className="hint"> (optional)</span>}</label><input id={id} className={`field ${mono ? "mono" : ""}`} name={name} defaultValue={value} placeholder={placeholder} type={type} required={!optional} /></div>;
+}
+
+function localRequestId() {
+  const bytes=crypto.getRandomValues(new Uint8Array(16));
+  bytes[6]=(bytes[6]&15)|64;bytes[8]=(bytes[8]&63)|128;
+  const hex=Array.from(bytes,b=>b.toString(16).padStart(2,"0")).join("");
+  return [hex.slice(0,8),hex.slice(8,12),hex.slice(12,16),hex.slice(16,20),hex.slice(20)].join("-");
 }

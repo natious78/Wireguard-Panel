@@ -31,7 +31,7 @@ async function reconcileCreateCleanup(operation:PendingOperation){
   if(!peer){await finishReconciledFailure(operation.id,{cleanupComplete:true,reason:"staged peer already removed"});return}
   const client=clientForRouter(await getRouter(peer.router_id));
   try{
-    await deleteOwnedPeerQueueRemote(client,peer.id);
+    await deleteOwnedPeerQueueRemote(client,peer.id,peer.client_ip);
     const remote=(await client.getPeers()).find((item)=>item.id===peer.remote_id||item.publicKey===peer.public_key);
     if(remote)await client.deletePeer(remote.id);
     const remains=(await client.getPeers()).some((item)=>item.id===peer.remote_id||item.publicKey===peer.public_key);
@@ -51,7 +51,7 @@ async function reconcileDeleteCleanup(operation:PendingOperation){
     const remote=(await client.getPeers()).find((item)=>item.id===peer.remote_id||item.publicKey===peer.public_key);
     if(remote)await client.deletePeer(remote.id);
     if((await client.getPeers()).some((item)=>item.id===peer.remote_id||item.publicKey===peer.public_key))throw new Error("Peer deletion could not be verified on RouterOS.");
-    const queuesRemoved=await deleteOwnedPeerQueueRemote(client,peer.id);
+    const queuesRemoved=await deleteOwnedPeerQueueRemote(client,peer.id,peer.client_ip);
     await archiveAndDeletePeer(peer,queuesRemoved);
     await operationStep(operation.id,"reconciliation_cleanup","succeeded",{queuesRemoved});
     await finishOperation(operation.id,"completed",{cleanupComplete:true,queuesRemoved});

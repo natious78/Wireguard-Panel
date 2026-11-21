@@ -3,7 +3,7 @@ import { audit } from "@/lib/audit";
 import { fail, handleApiError } from "@/lib/api";
 import { getPeerConfig } from "@/server/peer-service";
 
-function safeName(value: string) { return value.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "wireguard-peer"; }
+import { tunnelBasename } from "@/lib/tunnel-filename";
 
 export async function GET(request: Request, context: { params: Promise<{ id: string }> }) {
   const download=new URL(request.url).searchParams.get("download")!=="0";
@@ -16,7 +16,7 @@ export async function GET(request: Request, context: { params: Promise<{ id: str
     return new Response(peer.config, {
       headers: {
         "Content-Type": "text/plain; charset=utf-8",
-        "Content-Disposition": `${download?"attachment":"inline"}; filename="${safeName(peer.name)}-wireguard.conf"`,
+        "Content-Disposition": `${download?"attachment":"inline"}; filename="${tunnelBasename(peer.name, id)}.conf"`,
         "Cache-Control": "no-store",
         "X-Content-Type-Options": "nosniff",
       },

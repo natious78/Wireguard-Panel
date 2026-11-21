@@ -17,6 +17,7 @@ export class ReconciliationConflictError extends Error {
 }
 
 export type CreatePeerInput = {
+  requestId?: string;
   routerId: string;
   interfaceId: string;
   poolId:string;
@@ -52,7 +53,15 @@ type InterfaceRow = {
 };
 
 export async function createPeer(input: CreatePeerInput) {
-  const peerId = randomUUID();
+  const peerId = input.requestId ?? randomUUID();
+  if (input.requestId) {
+    const existing=(await query("SELECT id, name, created_by, router_id, pool_id, client_ip, lifecycle_status FROM peers WHERE id=$1",[peerId])).rows[0];
+    if(existing){
+      if(existing.lifecycle_status!=="active" || existing.name!==input.name || existing.router_id!==input.routerId || existing.created_by!==input.userId || existing.pool_id!==input.poolId)
+        throw new Error("Review the existing provisioning request before retrying.");
+      return {id:peerId,clientIp:existing.client_ip as string,poolId:existing.pool_id as string};
+    }
+  }
   const operationId = await startOperation({ type: "peer_create", routerId: input.routerId, userId: input.userId, context: { peerId, name: input.name } });
   const router = await getRouter(input.routerId);
   const interfaceResult = await query<InterfaceRow>("SELECT * FROM wireguard_interfaces WHERE id=$1 AND router_id=$2", [input.interfaceId, input.routerId]);
@@ -134,7 +143,7 @@ export async function createPeer(input: CreatePeerInput) {
   } catch (error) {
     const cleanupErrors: string[] = [];
     if (remoteId) {
-      await deleteOwnedPeerQueueRemote(client, peerId).catch((cleanupError) => cleanupErrors.push(`queue: ${cleanupError instanceof Error ? cleanupError.message : "cleanup failed"}`));
+      await deleteOwnedPeerQueueRemote(client, peerId, orphan.ip).catch((cleanupError) => cleanupErrors.push(`queue: ${cleanupError instanceof Error ? cleanupError.message : "cleanup failed"}`));
       await client.deletePeer(remoteId).catch((cleanupError) => cleanupErrors.push(`peer: ${cleanupError instanceof Error ? cleanupError.message : "cleanup failed"}`));
       const stillRemote = await client.getPeers().then((peers) => peers.some((peer) => peer.id === remoteId)).catch(() => true);
       if (stillRemote) cleanupErrors.push("peer: deletion could not be verified");
@@ -218,7 +227,7 @@ export async function deletePeer(peerId: string, userId?: string) {
     const stillExists = (await client.getPeers()).some((peer) => peer.id === remote.id || peer.publicKey === row.public_key);
     if (stillExists) throw new Error("RouterOS reported success but the peer still exists.");
     await operationStep(operationId, "router_peer", "succeeded", { remoteId: remote.id });
-    const queuesRemoved = await deleteOwnedPeerQueueRemote(client, peerId);
+    const queuesRemoved = await deleteOwnedPeerQueueRemote(client, peerId, row.client_ip);
     await operationStep(operationId, "bandwidth_cleanup", "succeeded", { queuesRemoved });
     await withTransaction(async db=>{
       const history = await db.query<{ quota_history: unknown }>(
@@ -382,9 +391,9 @@ export async function updatePeer(peerId: string, input: UpdatePeerInput) {
     });
     databaseCommitted=true;
     await operationStep(operationId, "database_state", "succeeded", { routerId: input.routerId, interfaceId: input.interfaceId, clientIp });
-    if(changingRouter)await deleteOwnedPeerQueueRemote(sourceClient,peerId);
+    if(changingRouter)await deleteOwnedPeerQueueRemote(sourceClient,peerId,row.client_ip);
     const bandwidthPolicy=await getEffectivePeerBandwidth(peerId);
-    const bandwidth=await applyPeerBandwidthRemote(targetClient,{id:peerId,name:input.name,clientIp},bandwidthPolicy,{force:true});
+    const bandwidth=await applyPeerBandwidthRemote(targetClient,{id:peerId,name:input.name,clientIp},bandwidthPolicy,{force:true,previousClientIp:changingRouter ? null : row.client_ip});
     await persistBandwidthResult(undefined,input.routerId,peerId,bandwidthPolicy,bandwidth);
     await operationStep(operationId,"bandwidth","succeeded",{action:bandwidth.action,source:bandwidthPolicy.source});
     if(row.private_key_encrypted)await refreshPeerQr(peerId);

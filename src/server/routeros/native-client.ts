@@ -1,3 +1,4 @@
+import type { PppSecret, PppService } from "@/lib/vpn-protocols";
 import net from "node:net";
 import tls from "node:tls";
 import { normalizeInterface, normalizePeer, rosBoolean, versionSupportsWireGuard } from "./normalize";
@@ -39,6 +40,13 @@ export class NativeRouterOsClient implements RouterOsClient {
     }
   }
 
+  pppServerSettings(service: PppService) {return this.command("/interface/"+service+"-server/server/print",{".proplist":"enabled,disabled"});}
+  async pppProfiles(){return (await this.command("/ppp/profile/print",{".proplist":"name"})).map(r=>r.name);}
+  listPppSecrets() { return this.command("/ppp/secret/print", {".proplist": ".id,name,service,profile,comment,disabled"}); }
+  async createPppSecret(input: PppSecret) { await this.command("/ppp/secret/add", input); }
+  listPppSessions() { return this.command("/ppp/active/print", {".proplist": ".id,name,service"}); }
+  async disconnectPppSession(id: string) { await this.command("/ppp/active/remove", {".id": id}); }
+  async deletePppSecret(id: string) { await this.command("/ppp/secret/remove", {".id": id}); }
   async testConnection(): Promise<RouterFacts> {
     const [resourceRows, identityRows] = await Promise.all([
       this.command("/system/resource/print"),
@@ -236,4 +244,4 @@ function toNativeInterface(input: CreateRemoteInterface | UpdateRemoteInterface)
   return { name: input.name, "listen-port": input.listenPort, mtu: input.mtu, disabled: input.disabled };
 }
 function toNativeSimpleQueue(input:CreateRemoteSimpleQueue|UpdateRemoteSimpleQueue){return{name:input.name,target:input.target,"max-limit":input.maxLimit,comment:input.comment,disabled:input.disabled,"burst-limit":input.burstLimit,"burst-threshold":input.burstThreshold,"burst-time":input.burstTime}}
-function normalizeSimpleQueue(row:Record<string,string>):RemoteSimpleQueue{return{id:row[".id"]??"",name:row.name??"",target:row.target??row["target-addresses"]??"",maxLimit:row["max-limit"]??"0/0",burstLimit:row["burst-limit"]??"0/0",burstThreshold:row["burst-threshold"]??"0/0",burstTime:row["burst-time"]??"0s/0s",disabled:rosBoolean(row.disabled),comment:row.comment??"",dynamic:rosBoolean(row.dynamic),invalid:rosBoolean(row.invalid)}}
+function normalizeSimpleQueue(row:Record<string,string>):RemoteSimpleQueue{return{parent:row.parent,id:row[".id"]??"",name:row.name??"",target:row.target??row["target-addresses"]??"",maxLimit:row["max-limit"]??"0/0",burstLimit:row["burst-limit"]??"0/0",burstThreshold:row["burst-threshold"]??"0/0",burstTime:row["burst-time"]??"0s/0s",disabled:rosBoolean(row.disabled),comment:row.comment??"",dynamic:rosBoolean(row.dynamic),invalid:rosBoolean(row.invalid)}}

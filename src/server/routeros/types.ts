@@ -1,3 +1,4 @@
+import type { PppSecret, PppService } from "@/lib/vpn-protocols";
 export type RouterApiType = "native" | "rest";
 
 export type RouterConnectionOptions = {
@@ -58,6 +59,7 @@ export type RemoteMangleRule = Record<string, string>;
 export type RemoteFilterRule = Record<string, string>;
 
 export type RemoteSimpleQueue = {
+  parent?: string;
   id:string;
   name:string;
   target:string;
@@ -102,6 +104,13 @@ export type CreateRemoteInterface = { name: string; listenPort: number; mtu: num
 export type UpdateRemoteInterface = Partial<CreateRemoteInterface>;
 
 export interface RouterOsClient {
+  pppServerSettings(service: PppService): Promise<Record<string,string>[]>;
+  pppProfiles(): Promise<string[]>;
+  listPppSecrets(): Promise<Record<string,string>[]>;
+  createPppSecret(input: PppSecret): Promise<void>;
+  listPppSessions(): Promise<Record<string,string>[]>;
+  disconnectPppSession(id: string): Promise<void>;
+  deletePppSecret(id: string): Promise<void>;
   testConnection(): Promise<RouterFacts>;
   getClock(): Promise<RouterClock>;
   getInterfaces(): Promise<RemoteWireGuardInterface[]>;

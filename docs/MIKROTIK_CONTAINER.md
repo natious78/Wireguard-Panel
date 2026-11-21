@@ -17,6 +17,8 @@ One container was rejected as a production architecture. The application uses Po
 
 There is no Redis, cache container, Docker socket, or privileged container. A third reverse-proxy container such as Caddy is optional when the UI must be published over trusted HTTPS.
 
+For VLESS and VMess, add the panel-managed Xray companion and route its WebSocket paths through your TLS reverse proxy. [VPN access setup](VPN_ACCESS.md)
+
 ## Current architecture audit
 
 | Area | Implementation |

@@ -66,6 +66,7 @@ export const routerSchema = z.object({
 export const routerUpdateSchema = routerSchema.extend({ password: z.string().max(512).optional() });
 
 export const peerCreateSchema = z.object({
+  requestId: z.string().uuid().optional(),
   routerId: z.string().uuid(),
   interfaceId: z.string().uuid(),
   poolId: z.string().uuid(),

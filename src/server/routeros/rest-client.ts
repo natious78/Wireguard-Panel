@@ -1,3 +1,4 @@
+import type { PppSecret, PppService } from "@/lib/vpn-protocols";
 import { normalizeInterface, normalizePeer, rosBoolean, versionSupportsWireGuard } from "./normalize";
 import type {
   CreateRemoteInterface,
@@ -68,6 +69,16 @@ export class RestRouterOsClient implements RouterOsClient {
     }
   }
 
+  async pppServerSettings(service: PppService) {
+    const rows=await this.request<Record<string,string>[] | Record<string,string>>("interface/"+service+"-server/server?.proplist=enabled,disabled");
+    return Array.isArray(rows)?rows:[rows];
+  }
+  async pppProfiles(){return (await this.request<Record<string,string>[]>("ppp/profile?.proplist=name")).map(r=>r.name);}
+  listPppSecrets() { return this.request<Record<string,string>[]>("ppp/secret?.proplist=.id,name,service,profile,comment,disabled"); }
+  async createPppSecret(input: PppSecret) { await this.request("ppp/secret", { method: "PUT", body: JSON.stringify(input) }); }
+  listPppSessions() { return this.request<Record<string,string>[]>("ppp/active?.proplist=.id,name,service"); }
+  async disconnectPppSession(id: string) { await this.request("ppp/active/" + encodeURIComponent(id), {method:"DELETE"}); }
+  async deletePppSecret(id: string) { await this.request("ppp/secret/" + encodeURIComponent(id), {method:"DELETE"}); }
   async testConnection(): Promise<RouterFacts> {
     const [resourceRows, identityRows] = await Promise.all([
       this.request<Record<string, string>[]>("system/resource"),
@@ -162,4 +173,4 @@ function toRosInterface(input: CreateRemoteInterface | UpdateRemoteInterface) {
   }).filter(([, value]) => value !== undefined));
 }
 function toRosSimpleQueue(input:CreateRemoteSimpleQueue|UpdateRemoteSimpleQueue){return Object.fromEntries(Object.entries({name:input.name,target:input.target,"max-limit":input.maxLimit,comment:input.comment,disabled:input.disabled===undefined?undefined:input.disabled?"yes":"no","burst-limit":input.burstLimit,"burst-threshold":input.burstThreshold,"burst-time":input.burstTime}).filter(([,value])=>value!==undefined))}
-function normalizeSimpleQueue(row:Record<string,unknown>):RemoteSimpleQueue{return{id:String(row[".id"]??""),name:String(row.name??""),target:String(row.target??row["target-addresses"]??""),maxLimit:String(row["max-limit"]??"0/0"),burstLimit:String(row["burst-limit"]??"0/0"),burstThreshold:String(row["burst-threshold"]??"0/0"),burstTime:String(row["burst-time"]??"0s/0s"),disabled:rosBoolean(row.disabled),comment:String(row.comment??""),dynamic:rosBoolean(row.dynamic),invalid:rosBoolean(row.invalid)}}
+function normalizeSimpleQueue(row:Record<string,unknown>):RemoteSimpleQueue{return{parent:String(row.parent??""),id:String(row[".id"]??""),name:String(row.name??""),target:String(row.target??row["target-addresses"]??""),maxLimit:String(row["max-limit"]??"0/0"),burstLimit:String(row["burst-limit"]??"0/0"),burstThreshold:String(row["burst-threshold"]??"0/0"),burstTime:String(row["burst-time"]??"0s/0s"),disabled:rosBoolean(row.disabled),comment:String(row.comment??""),dynamic:rosBoolean(row.dynamic),invalid:rosBoolean(row.invalid)}}

@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import { useState } from "react";
 import { Clipboard, Download, Edit3, KeyRound, LoaderCircle, Power, PowerOff, QrCode, RotateCcw, TimerReset, Trash2, X } from "lucide-react";
 import { api } from "@/lib/client-api";
+import { ShareQr } from "./share-qr";
 import { ConfirmationDialog } from "./confirmation-dialog";
 
 type QuotaPeriod = "one_time" | "daily" | "weekly" | "monthly";
@@ -38,14 +39,14 @@ export function PeerDetailActions({peer,routers,interfaces,pools}:{peer:Peer;rou
     }catch(e){setError(e instanceof Error?e.message:"Action failed")}finally{setBusy("")}
   };
   const regenerate=async()=>{setBusy("regenerate");setError("");try{await api(`/api/peers/${peer.id}/regenerate`,{method:"POST",body:JSON.stringify({usePresharedKey:false})});setPending(null);router.refresh()}catch(e){setError(e instanceof Error?e.message:"Regeneration failed")}finally{setBusy("")}};
-  const reveal=async()=>{setBusy("config");setError("");try{const response=await fetch(`/api/peers/${peer.id}/config`,{cache:"no-store"});if(!response.ok){const body=await response.json();throw new Error(body.error)}setConfig(await response.text())}catch(e){setError(e instanceof Error?e.message:"Configuration unavailable")}finally{setBusy("")}};
+  const reveal=async()=>{setBusy("config");setError("");try{const response=await fetch(`/api/peers/${peer.id}/config?download=0`,{cache:"no-store"});if(!response.ok){const body=await response.json();throw new Error(body.error)}setConfig(await response.text())}catch(e){setError(e instanceof Error?e.message:"Configuration unavailable")}finally{setBusy("")}};
 
   return <>
     <div className="peer-action-layout"><div className="actions peer-primary-actions">
       {peer.managed&&<>
         <a className="button button-primary" href={`/api/peers/${peer.id}/config`}><Download/>Download config</a>
         <button className="button" onClick={()=>setQr(true)}><QrCode/>Show QR</button>
-        <button className="button" onClick={reveal} disabled={!!busy}>{busy==="config"?<LoaderCircle className="spin"/>:<Clipboard/>}Copy config</button>
+        <button className="button" onClick={reveal} disabled={!!busy}>{busy==="config"?<LoaderCircle className="spin"/>:<Clipboard/>}View config</button>
       </>}
       {peer.disabled&&peer.disabledReason==="quota"
         ? <button className="button" onClick={()=>setPending("temporary_reenable")} disabled={!!busy}>{busy==="temporary_reenable"?<LoaderCircle className="spin"/>:<TimerReset/>}Re-enable for 1 hour</button>
@@ -57,7 +58,7 @@ export function PeerDetailActions({peer,routers,interfaces,pools}:{peer:Peer;rou
     {error&&<div className="form-message form-message-error" role="alert" style={{marginTop:10}}>{error}</div>}
     {pending&&<ConfirmationDialog {...confirmationCopy(pending,peer)} loading={busy===pending} error={error} onCancel={()=>{setPending(null);setError("")}} onConfirm={async()=>{if(pending==="regenerate")await regenerate();else await action(pending)}}/>}
     {config&&<div className="dialog-backdrop"><section className="dialog" role="dialog" aria-modal="true" aria-labelledby="client-config-title"><header className="dialog-header"><div><h2 id="client-config-title">Client configuration</h2><p>Sensitive. Close it when finished.</p></div><button className="button button-ghost icon-button" aria-label="Close configuration" onClick={()=>setConfig("")}><X/></button></header><div className="dialog-body"><pre className="code-block">{config}</pre></div><footer className="dialog-footer"><button className="button" onClick={async()=>{await navigator.clipboard.writeText(config)}}><Clipboard/>Copy</button><button className="button button-primary" onClick={()=>setConfig("")}>Done</button></footer></section></div>}
-    {qr&&<div className="dialog-backdrop"><section className="dialog" role="dialog" aria-modal="true" aria-labelledby="qr-title"><header className="dialog-header"><div><h2 id="qr-title">{peer.name} QR code</h2><p>Scan with the official WireGuard mobile app.</p></div><button className="button button-ghost icon-button" aria-label="Close QR code" onClick={()=>setQr(false)}><X/></button></header><div className="dialog-body" style={{textAlign:"center"}}><img src={`/api/peers/${peer.id}/qr`} alt={`WireGuard configuration QR code for ${peer.name}`} width={768} height={768} loading="lazy" style={{width:"min(100%,480px)",height:"auto",borderRadius:12}}/></div><footer className="dialog-footer"><button className="button" onClick={()=>{setQr(false);void reveal()}}><Clipboard/>Copy config</button><button className="button" disabled={busy==="qr"} onClick={async()=>{setBusy("qr");setError("");try{await api(`/api/peers/${peer.id}/qr`,{method:"POST"});router.refresh()}catch(e){setError(e instanceof Error?e.message:"QR regeneration failed")}finally{setBusy("")}}}>{busy==="qr"?<LoaderCircle className="spin"/>:<RotateCcw/>}Regenerate</button><a className="button" href={`/api/peers/${peer.id}/qr?format=svg&download=1`}><Download/>SVG</a><a className="button button-primary" href={`/api/peers/${peer.id}/qr?download=1`}><Download/>PNG</a></footer></section></div>}
+    {qr&&<div className="dialog-backdrop"><section className="dialog" role="dialog" aria-modal="true" aria-labelledby="qr-title"><header className="dialog-header"><div><h2 id="qr-title">{peer.name} QR code</h2><p>Scan with the official WireGuard mobile app.</p></div><button className="button button-ghost icon-button" aria-label="Close QR code" onClick={()=>setQr(false)}><X/></button></header><div className="dialog-body" style={{textAlign:"center"}}><img src={`/api/peers/${peer.id}/qr`} alt={`WireGuard configuration QR code for ${peer.name}`} width={768} height={768} loading="lazy" style={{width:"min(100%,480px)",height:"auto",borderRadius:12}}/></div><footer className="dialog-footer"><ShareQr id={peer.id} name={peer.name}/><button className="button" onClick={()=>{setQr(false);void reveal()}}><Clipboard/>View config</button><button className="button" disabled={busy==="qr"} onClick={async()=>{setBusy("qr");setError("");try{await api(`/api/peers/${peer.id}/qr`,{method:"POST"});router.refresh()}catch(e){setError(e instanceof Error?e.message:"QR regeneration failed")}finally{setBusy("")}}}>{busy==="qr"?<LoaderCircle className="spin"/>:<RotateCcw/>}Regenerate</button><a className="button" href={`/api/peers/${peer.id}/qr?format=svg&download=1`}><Download/>SVG</a><a className="button button-primary" href={`/api/peers/${peer.id}/qr?download=1`}><Download/>Download PNG</a></footer></section></div>}
     {edit&&<PeerEditDialog peer={peer} routers={routers} interfaces={interfaces} pools={pools} close={()=>setEdit(false)}/>}
   </>;
 }

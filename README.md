@@ -11,6 +11,8 @@ The web application is available at `http://SERVER-IP:2040`. It is also a Progre
 
 Do not commit `.env`, PostgreSQL data, database dumps, or exported container images. RouterOS `.tar` archives are build artifacts and must be generated or attached to a release, not stored in Git.
 
+For L2TP, SSTP, OpenVPN, VLESS and VMess subscriber access, see the [VPN provisioning and companion container guide](docs/VPN_ACCESS.md).
+
 ## What is included
 
 - Native RouterOS API (8728/8729) and RouterOS REST adapters behind one service interface

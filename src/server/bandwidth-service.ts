@@ -137,7 +137,7 @@ export async function applyPeerBandwidthRemote(
   client: RouterOsClient,
   peer: { id: string; name: string; clientIp: string },
   policy: EffectiveBandwidthPolicy,
-  options: { force?: boolean } = {},
+  options: { force?: boolean; previousClientIp?: string | null } = {},
 ): Promise<BandwidthApplyResult> {
   const [queues, queueTrees, mangleRules, filterRules] = await Promise.all([
     client.getSimpleQueues(), client.getQueueTrees(), client.getMangleRules(), client.getFilterRules(),
@@ -150,8 +150,9 @@ export async function applyPeerBandwidthRemote(
     throw new BandwidthConflictError(`Multiple application-owned queues exist for ${peer.name}; automatic changes are blocked.`, owned.map(conflictSummary));
   }
 
+  assertDedicatedTarget(owned, [peer.clientIp, options.previousClientIp], queues);
   const conflicting = queues.filter((queue) => queue.comment.trim() !== owner && queueTargetsIp(queue, peer.clientIp));
-  if (conflicting.length) {
+  if (desired && conflicting.length) {
     throw new BandwidthConflictError(`Bandwidth shaping conflicts with an existing RouterOS queue targeting ${peer.clientIp}.`, conflicting.map(conflictSummary));
   }
 
@@ -160,9 +161,9 @@ export async function applyPeerBandwidthRemote(
     if (advancedConflicts.length) {
       throw new BandwidthConflictError(`RouterOS queue-tree or mangle rules already shape ${peer.clientIp}; automatic Simple Queue enforcement is blocked.`, advancedConflicts);
     }
-    const fastTrack = enabledFastTrackRules(filterRules);
+    const fastTrack = enabledFastTrackRules(filterRules, peer.clientIp);
     if (fastTrack.length) {
-      throw new BandwidthConflictError("Enabled RouterOS FastTrack rules may bypass Simple Queue enforcement. Exclude this WireGuard traffic from FastTrack or disable the rule before applying a limit.", fastTrack);
+      throw new BandwidthConflictError("Enabled RouterOS FastTrack rules may bypass Simple Queue enforcement. Review FastTrack matching for this peer. Keep load balancing and acceleration for the other users.", fastTrack);
     }
   }
 
@@ -195,9 +196,19 @@ export async function applyPeerBandwidthRemote(
   return { state: "synced", desired, remote: verified, action: current ? "updated" : "created" };
 }
 
-export async function deleteOwnedPeerQueueRemote(client: RouterOsClient, peerId: string) {
+function assertDedicatedTarget(owned: RemoteSimpleQueue[], addresses: (string | null | undefined)[], queues: RemoteSimpleQueue[]) {
+  const targets = new Set(addresses.filter(Boolean).flatMap(ip => [ip, ip + "/32"]));
+  if (owned.length > 1 || owned.some(q => q.dynamic || !targets.has(q.target.trim())
+    || queues.some(child => child.parent === q.id || child.parent === q.name))) {
+    throw new BandwidthConflictError("Queue ownership or target changed. Review it on RouterOS before continuing.", owned.map(conflictSummary));
+  }
+}
+
+export async function deleteOwnedPeerQueueRemote(client: RouterOsClient, peerId: string, ip: string | null) {
   const owner = queueOwnershipComment(peerId);
-  const owned = (await client.getSimpleQueues()).filter((queue) => queue.comment.trim() === owner);
+  const queues = await client.getSimpleQueues();
+  const owned = queues.filter((queue) => queue.comment.trim() === owner);
+  assertDedicatedTarget(owned, [ip], queues);
   for (const queue of owned) await client.deleteSimpleQueue(queue.id);
   const remaining = (await client.getSimpleQueues()).filter((queue) => queue.comment.trim() === owner);
   if (remaining.length) throw new Error("Application-owned RouterOS queue cleanup could not be verified.");
@@ -252,7 +263,7 @@ export async function observeAllBandwidth() {
     try{
       const router=await getRouter(routerRow.id);client=clientForRouter(router);
       const [queues,queueTrees,mangleRules,filterRules,peers]=await Promise.all([client.getSimpleQueues(),client.getQueueTrees(),client.getMangleRules(),client.getFilterRules(),query<{id:string;router_id:string;name:string;client_ip:string|null}>(
-        "SELECT id,router_id,name,host(client_ip) client_ip FROM peers WHERE router_id=$1 AND lifecycle_status IN ('active','needs_reconciliation') AND client_ip IS NOT NULL ORDER BY id",[router.id])]);
+        "SELECT id,router_id,name,host(client_ip::inet) client_ip FROM peers WHERE router_id=$1 AND lifecycle_status IN ('active','needs_reconciliation') AND client_ip IS NOT NULL ORDER BY id",[router.id])]);
       for(const peer of peers.rows){
         try{const result=await observePeerWithQueues(peer,await getEffectivePeerBandwidth(peer.id),queues,queueTrees,mangleRules,filterRules);totals.peers+=1;if(result.state!=="synced")totals.drifts+=1}
         catch{totals.failed+=1}
@@ -268,7 +279,7 @@ export async function observeAllBandwidth() {
 async function observePeerWithQueues(peer:{id:string;router_id:string;name:string;client_ip:string|null},policy:EffectiveBandwidthPolicy,queues:RemoteSimpleQueue[],queueTrees:RemoteQueueTree[]=[],mangleRules:RemoteMangleRule[]=[],filterRules:RemoteFilterRule[]=[]){
   if(!peer.client_ip)return{state:"not_configured" as const,policy,desired:null,owned:[],conflicts:[]};
   const desired=desiredSimpleQueue({id:peer.id,name:peer.name,clientIp:peer.client_ip},policy);const owner=queueOwnershipComment(peer.id);
-  const owned=queues.filter((queue)=>queue.comment.trim()===owner);const conflicts=[...queues.filter((queue)=>queue.comment.trim()!==owner&&queueTargetsIp(queue,peer.client_ip!)).map(conflictSummary),...(desired?advancedShapingConflicts(peer.client_ip,queueTrees,mangleRules):[]),...(desired?enabledFastTrackRules(filterRules):[])];
+  const owned=queues.filter((queue)=>queue.comment.trim()===owner);const conflicts=[...queues.filter((queue)=>desired&&queue.comment.trim()!==owner&&queueTargetsIp(queue,peer.client_ip!)).map(conflictSummary),...(desired?advancedShapingConflicts(peer.client_ip,queueTrees,mangleRules):[]),...(desired?enabledFastTrackRules(filterRules, peer.client_ip):[])];
   const state=conflicts.length?"conflict":owned.length>1?"duplicate":desired&&!owned.length?"missing":!desired&&owned.length?"changed_externally":desired&&owned[0]&&!queueMatchesDesired(owned[0],desired)?"changed_externally":"synced";
   await query("UPDATE peers SET bandwidth_source=$2,bandwidth_sync_state=$3,updated_at=now() WHERE id=$1",[peer.id,policy.source,state]);
   if(state!=="synced"){
@@ -283,7 +294,7 @@ async function observePeerWithQueues(peer:{id:string;router_id:string;name:strin
 }
 
 async function loadPeer(peerId: string) {
-  const result = await query<{ id: string; router_id: string; name: string; client_ip: string | null }>("SELECT id,router_id,name,host(client_ip) client_ip FROM peers WHERE id=$1", [peerId]);
+  const result = await query<{ id: string; router_id: string; name: string; client_ip: string | null }>("SELECT id,router_id,name,host(client_ip::inet) client_ip FROM peers WHERE id=$1", [peerId]);
   const peer = result.rows[0];
   if (!peer) throw new Error("Peer not found.");
   return peer;
@@ -309,8 +320,13 @@ function conflictSummary(queue: RemoteSimpleQueue) {
   return { id: queue.id, name: queue.name, target: queue.target, comment: queue.comment };
 }
 
-export function enabledFastTrackRules(rules:RemoteFilterRule[]){
-  return rules.filter(rule=>!recordDisabled(rule)&&String(rule.action??"").toLowerCase()==="fasttrack-connection")
+export function enabledFastTrackRules(rules: RemoteFilterRule[], peerIp?: string) {
+  const excludes = (value: string | undefined) => {
+    if (!peerIp || !value?.startsWith("!")) return false;
+    return recordTargetsIp(value.slice(1), peerIp);
+  };
+  return rules.filter(rule => !recordDisabled(rule) && rule.action === "fasttrack-connection"
+    && !(excludes(rule["src-address"]) && excludes(rule["dst-address"])))
     .map(rule=>({id:rule[".id"]??"",name:"FastTrack filter rule",target:rule.chain??"forward",comment:rule.comment??"Enabled FastTrack may bypass Simple Queues"}));
 }
 

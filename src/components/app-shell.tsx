@@ -28,8 +28,9 @@ const groups = [
     items: [{ href: "/dashboard", label: "Dashboard", icon: LayoutDashboard }],
   },
   {
-    label: "WireGuard",
+    label: "VPN services",
     items: [
+      { href: "/vpn-access", label: "VPN access", icon: Users },
       { href: "/peers", label: "Peers", icon: Waypoints },
       { href: "/interfaces", label: "Interfaces", icon: Cable },
       { href: "/pools", label: "IP Pools", icon: Network },
@@ -50,7 +51,7 @@ const groups = [
   },
 ];
 
-const allItems = groups.flatMap((group) => group.items);
+const allItems = groups.flatMap((group) => group.items).sort((a, b) => b.href.length - a.href.length);
 
 export function AppShell({ user, children }: { user: { username: string; role: string }; children: React.ReactNode }) {
   const pathname = usePathname();
@@ -69,7 +70,7 @@ export function AppShell({ user, children }: { user: { username: string; role: s
               <div className="nav-label">{group.label}</div>
               {group.items.filter(item=>item.href!=="/users"||user.role==="super_admin"||user.role==="admin").map((item) => {
                 const Icon = item.icon;
-                const active = pathname === item.href || pathname.startsWith(`${item.href}/`);
+                const active = current?.href === item.href;
                 return <a key={item.href} href={item.href} aria-current={active ? "page" : undefined} onClick={() => setMenu(false)}><Icon aria-hidden="true" />{item.label}</a>;
               })}
             </div>
