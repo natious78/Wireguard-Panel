@@ -3,6 +3,10 @@ import { NextRequest } from "next/server";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { POST as accountRequest } from "@/app/api/vpn-access/route";
 import { POST as agentRequest } from "@/app/api/vpn-agent/route";
+import { PUT as setPolicy, POST as resetUsage } from "@/app/api/accounts/[id]/policy/route";
+import { pollPppUsageAndPolicy } from "@/server/ppp-accounting";
+import { pollRouterTraffic } from "@/server/traffic-accounting";
+import { setMockPeerTraffic } from "@/server/routeros/mock-client";
 import { query } from "@/lib/db";
 import { encryptSecret } from "@/lib/security";
 import { createPool, deletePool } from "@/server/pool-service";
@@ -83,7 +87,7 @@ describe.skipIf(process.env.VPN_INTEGRATION !== "true")("account provisioning AP
     const getState=async()=> (await query("SELECT DISTINCT state,last_error FROM vpn_grants WHERE request_id=$1",[requestId])).rows;
     const applied=(await report([])).map(g=>g.id);
     await report(applied);
-    await query("INSERT INTO router_fair_sharing(router_id,enabled) VALUES($1,true)",[routerId]);
+    await query("INSERT INTO router_fair_sharing(router_id,enabled) VALUES($1,true) ON CONFLICT(router_id) DO UPDATE SET enabled=true",[routerId]);
     try {
       expect(await report(applied)).toEqual([]);
       expect(await getState()).toMatchObject([{state:"pending",last_error:expect.stringMatching(/egress address/)}]);
@@ -111,6 +115,52 @@ describe.skipIf(process.env.VPN_INTEGRATION !== "true")("account provisioning AP
       await query("UPDATE router_fair_sharing SET enabled=false WHERE router_id=$1",[routerId]);
       await reconcileFairSharing(routerId);
     }
+  });
+  it("enforces expiry and then a shared quota across all six services through the account API",async()=>{
+    const id=randomUUID(),ctx={params:Promise.resolve({id})};
+    const base={quotaLimitBytes:null,quotaPeriod:null,bandwidthMode:"unlimited",downloadLimitBps:null,uploadLimitBps:null,expiresAt:null};
+    const call=(method:"PUT"|"POST",body:Record<string,unknown>)=>(method==="PUT"?setPolicy:resetUsage)(
+      new NextRequest("http://localhost/api/accounts/"+id+"/policy",{method,body:JSON.stringify({routerId,...body})}),ctx);
+    const request={requestId:id,action:"create",routerId,name:"Universal account"};
+    const pair=await (await submit({action:"pair",routerId,host:"vpn.example.test"})).json();
+    const report=async(applied:string[])=>{
+      const response=await agentRequest(new Request("http://localhost/api/vpn-agent",{method:"POST",
+        headers:{authorization:"Bearer "+pair.data.token},body:JSON.stringify({applied,egressIps:[],statsVersion:1})}));
+      return (await response.json() as {id:string;accountId:string}[]).filter(g=>g.accountId===id).map(g=>g.id);
+    };
+    const remote=new MockRouterOsClient();
+    try {
+      expect((await submit({...request,protocols:["vless"],policy:{...base,expiresAt:new Date(Date.now()-60000).toISOString()}})).status).toBe(200);
+      expect((await submit({...request,existingAccount:true,protocols:["vmess","l2tp","sstp","ovpn"],wireguard:{interfaceId,poolId}})).status).toBe(200);
+      const grants=(await query("SELECT id,login,protocol FROM vpn_grants WHERE request_id=$1",[id])).rows;
+      const rid=(await query("SELECT remote_id FROM peers WHERE id=$1",[id])).rows[0].remote_id;
+      const check=async(blocked:boolean)=>{
+        const active=await report([]);
+        await report(active);
+        expect(active.length).toBe(blocked?0:2);
+        const secrets=(await remote.listPppSecrets()).filter(p=>grants.some(g=>g.login===p.name));
+        expect(secrets.map(p=>p.service).sort()).toEqual(["l2tp","ovpn","sstp"]);
+        const status=await query("SELECT protocol,state,last_error,policy_error FROM vpn_grants WHERE request_id=$1 ORDER BY protocol",[id]);
+        expect(secrets.map(p=>({protocol:p.service,disabled:p.disabled})),JSON.stringify(status.rows))
+          .toEqual(secrets.map(p=>({protocol:p.service,disabled:String(blocked)})));
+        expect((await remote.getPeers()).find(p=>p.id===rid)?.disabled).toBe(blocked);
+      };
+      await check(true);
+      expect((await call("PUT",base)).status).toBe(200);
+      await pollPppUsageAndPolicy(routerId); await check(false);
+      expect((await call("PUT",{...base,quotaLimitBytes:"100",quotaPeriod:"one_time"})).status).toBe(200);
+      await reconcileFairSharing(routerId);
+      const bindings=(await Promise.all((["l2tp","ovpn","sstp"] as const).map(s=>remote.pppBindings(s)))).flat();
+      const counters=vi.spyOn(MockRouterOsClient.prototype,"getInterfaceCounters")
+        .mockResolvedValue(bindings.map(link=>({".id":link[".id"],name:link.name,"rx-byte":"0","tx-byte":"0"})));
+      try {
+      setMockPeerTraffic(rid,50n,60n);
+      await pollRouterTraffic(routerId);
+      await pollPppUsageAndPolicy(routerId);await check(true);
+      expect((await call("POST",{action:"reset_usage"})).status).toBe(200);
+      await pollPppUsageAndPolicy(routerId);await check(false);
+      } finally { counters.mockRestore(); }
+    } finally { if ((await query("SELECT 1 FROM peers WHERE id=$1",[id])).rowCount) await deletePeer(id); }
   });
   it("rejects disabled routers and unavailable PPP inbounds before saving any requested services", async()=>{
     const requestId=randomUUID();

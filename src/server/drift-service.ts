@@ -98,7 +98,7 @@ async function resolvePeerDrift(drift: DriftRow, resolution: "keep_router" | "ap
 async function resolveBandwidthDrift(drift: DriftRow, resolution: "keep_router" | "apply_application") {
   if (!drift.peer_id) throw new Error("Peer not found.");
   if (resolution === "apply_application") {
-    await applyPeerBandwidth(drift.peer_id, { force: true });
+    await applyPeerBandwidth(drift.peer_id);
     return;
   }
   const peer = (await query<DriftPeer>("SELECT * FROM peers WHERE id=$1", [drift.peer_id])).rows[0];

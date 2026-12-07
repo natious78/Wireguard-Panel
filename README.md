@@ -19,7 +19,7 @@ For L2TP, SSTP, OpenVPN, VLESS and VMess subscriber access, see the [VPN provisi
 - Multiple routers, connection tests, RouterOS facts, interface discovery, and safe periodic synchronization
 - Existing peer import with `Imported` origin and no automatic deletion or overwrite
 - Managed peer creation, transactional IP-pool allocation, duplicate prevention, editing, enable/disable, expiration, explicit key rotation, and confirmed deletion
-- Optional one-time, daily, weekly, and monthly RX+TX traffic quotas with counter-reset-safe accounting and automatic per-peer RouterOS enforcement
+- Optional one-time, daily, weekly, and monthly RX+TX traffic quotas with counter-reset-safe accounting and account-wide enforcement across WireGuard, PPP and Xray
 - Peer comments synchronized with RouterOS, configurable quota timezone/boundaries, warning states, manual usage reset, and audited temporary re-enable
 - WireGuard Curve25519 keys, optional pre-shared keys, protected `.conf` export, and official-client-compatible PNG/SVG QR generation from the current encrypted configuration
 - Application-side WireGuard IPAM with confirmed subnet suggestions, reservations, imported-address detection, utilization, and transactional allocation
@@ -211,19 +211,11 @@ The worker checks expiration every `EXPIRATION_INTERVAL_SECONDS`. Expired peers 
 
 ## Traffic quotas and accounting
 
-Each peer can be Unlimited or have a custom MB, GB, or TB limit. Usage is always the combined total:
+Each subscriber has one traffic allowance, speed policy and expiration across its services on a router. Under **VPN access**, search for the subscriber and open the account to view usage or edit its policy. Adding a service preserves the subscriber's settings and usage.
 
-```text
-Current usage = RX + TX
-```
+The allowance counts upload plus download. Choose a total, daily, weekly or monthly period. Set the timezone, week start and monthly reset day under **Settings**. Resetting the current period keeps lifetime traffic. Existing WireGuard totals migrate automatically. PPP and Xray begin contributing as their counters become available.
 
-Supported periods are one-time/total, daily, weekly, and monthly. Configure the IANA timezone, week start, and monthly reset day under **Settings**. Scheduled boundaries use that timezone rather than UTC. Completed periods and manual resets are appended to `quota_period_history`; resetting current usage never deletes prior history.
-
-The worker polls each router approximately every `MIKROTIK_STATS_INTERVAL` seconds (30 by default). It stores raw observations and non-negative deltas separately. When RouterOS counters decrease after a reboot, reconnect, or counter reset, the new counter value is treated as usage since the reset—never as negative traffic. Lifetime and current-period counters therefore survive application/container restarts and RouterOS counter resets.
-
-When current-period RX + TX reaches the limit, the worker changes only that WireGuard peer's RouterOS `disabled` property and records the limit, period, reached time, usage at disable, and polling overshoot. WireGuard/RouterOS does not offer a native byte-perfect peer quota. Traffic transferred between polls can exceed the configured limit; a shorter interval reduces detection delay but increases RouterOS/API and database load.
-
-At a recurring boundary, only a peer whose disable reason is `quota` is automatically re-enabled. Manually disabled and expired peers remain disabled. Administrators can change/remove a limit, reset current usage with confirmation and audit logging, or grant a one-hour temporary re-enable; usage continues accumulating during that override and enforcement resumes afterward.
+The panel suspends the account's services when its allowance is exhausted or its expiration passes. Enforcement follows statistics polling and agent check-ins, so traffic can overshoot between observations. See the [VPN access guide](docs/VPN_ACCESS.md) for per-protocol requirements, accounting coverage, speed queues and upgrades.
 
 ## Security notes
 

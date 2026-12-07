@@ -1,4 +1,8 @@
 import { randomUUID } from "node:crypto";
+import { applyPppPolicy } from "./ppp-policy";
+import { capturePppTail } from "./ppp-usage";
+import { getAccountPolicyState } from "./account-policy";
+import { isPppBandwidthReady } from "./fair-sharing";
 import { z } from "zod";
 import { query, withTransaction } from "@/lib/db";
 import { decryptSecret, encryptSecret, opaqueToken, redactError } from "@/lib/security";
@@ -70,35 +74,37 @@ export async function createGrants(input: z.infer<typeof grantInput>) {
   return {pendingPpp};
 }
 
-export async function reconcilePpp(id: string) {
+export async function reconcilePpp(id: string, telemetryUnavailable=false) {
   await withTransaction(async db => {
-    const g = (await db.query<Grant>("SELECT * FROM vpn_grants WHERE id=$1 FOR UPDATE",[id])).rows[0];
+    const g = (await db.query<Grant & {request_id:string;created_at:Date}>("SELECT * FROM vpn_grants WHERE id=$1 FOR UPDATE",[id])).rows[0];
     if (!g || !isPpp(g.protocol)) return;
-    const router = (await db.query<RouterRow>("SELECT * FROM routers WHERE id=$1", [g.router_id])).rows[0];
+    const router = (await db.query<RouterRow>("SELECT * FROM routers WHERE id=$1",[g.router_id])).rows[0];
     if (!router.enabled && g.state !== "revoking") throw new Error("Enable this router before provisioning access.");
+    const policy = await getAccountPolicyState(db,g.router_id,g.request_id);
+    const shapingPending = g.state !== "revoking" &&
+      !(await isPppBandwidthReady(g.router_id,g.request_id,g.id,db));
+    const awaitingStats = !!policy.quota_limit_bytes && (telemetryUnavailable ||
+      policy.unmeasured_protocols.includes(g.protocol) || policy.stale_protocols.includes(g.protocol));
+    const suspend = !!policy.blocked_reason || shapingPending || awaitingStats;
     const client = clientForRouter(router);
-    const marker = "wg-control:access:" + id;
     try {
-      const matches = (rows: Record<string,string>[]) => rows.filter(r=>r.name === g.login || r.comment === marker);
-      const verify = (r: Record<string,string>) => r.comment === marker && r.name === g.login && r.service === g.protocol && r.profile === g.profile;
-      const remote = matches(await client.listPppSecrets());
-      if (remote.length > 1 || remote.some(r => !verify(r))) throw new Error("PPP ownership conflict. Review the secret on the router.");
+      const meteredGrant={...g,protocol:g.protocol,accounting_started_at:policy.accounting_started_at};
+      const result = await applyPppPolicy(client,meteredGrant,()=>decryptSecret(g.secret_encrypted),suspend,g.state === "revoking",
+        (hadActive,lastLogout)=>capturePppTail(db,meteredGrant,client,hadActive,!!policy.quota_limit_bytes,lastLogout));
       if (g.state === "revoking") {
-        if (remote[0]) await client.deletePppSecret(remote[0][".id"]);
-        if (matches(await client.listPppSecrets()).length) throw new Error("RouterOS still has the PPP secret.");
-        const sessions = async () => (await client.listPppSessions()).filter(s => s.name === g.login && s.service === g.protocol);
-        for (const session of await sessions()) await client.disconnectPppSession(session[".id"]);
-        if ((await sessions()).length) throw new Error("RouterOS still has an active session for this credential.");
         await db.query("DELETE FROM vpn_grants WHERE id=$1",[id]);
       } else {
-        if (!remote.length) await client.createPppSecret({name:g.login, password:decryptSecret(g.secret_encrypted), service:g.protocol, profile:g.profile, comment:marker});
-        const confirmed = matches(await client.listPppSecrets());
-        if (confirmed.length !== 1 || !verify(confirmed[0]) || ["yes","true"].includes(String(confirmed[0].disabled))) throw new Error("PPP secret could not be verified. Retry in VPN access.");
-        await db.query("UPDATE vpn_grants SET state='active',last_error=NULL WHERE id=$1",[id]);
+        const problem = shapingPending ? "Waiting for RouterOS to verify the persistent PPP binding and any bandwidth limit. Use a single-session PPP profile." :
+          awaitingStats ? "Waiting for a successful PPP traffic measurement." :
+          !suspend && result.disabled ? "PPP secret was disabled on the router." : null;
+        await db.query(`UPDATE vpn_grants SET state=$2,last_error=$3,policy_error=$6,
+          policy_disabled=$4,policy_blocked=$5 WHERE id=$1`,
+          [id,result.disabled ? "pending" : "active",problem,result.policyOwned,!!policy.blocked_reason && result.disabled,
+            awaitingStats && !policy.blocked_reason ? problem : null]);
       }
     } finally { await client.close(); }
   }).catch(async error => {
-    await query("UPDATE vpn_grants SET last_error=$2 WHERE id=$1 AND state<>'active'",[id,redactError(error)]);
+    await query("UPDATE vpn_grants SET last_error=$2,policy_error=$2 WHERE id=$1",[id,redactError(error)]);
     throw error;
   });
 }
@@ -109,7 +115,9 @@ export async function revokeGrant(id:string) {
 }
 
 export async function accessCredential(id:string) {
-  const g = (await query<Grant>("SELECT * FROM vpn_grants WHERE id=$1 AND state='active'",[id])).rows[0];
+  const g = (await query<Grant>(`SELECT g.* FROM vpn_grants g JOIN vpn_account_policy_status p
+    ON p.router_id=g.router_id AND p.account_id=g.request_id
+    WHERE g.id=$1 AND g.state='active' AND NOT g.policy_blocked AND p.blocked_reason IS NULL`,[id])).rows[0];
   if (!g) throw new Error("This credential is unavailable until provisioning is confirmed.");
   const secret = decryptSecret(g.secret_encrypted);
   if (isPpp(g.protocol)) return ["Server " + routerEndpoint(await getRouter(g.router_id)), "Service " + g.protocol.toUpperCase(), "Username " + g.login, "Password " + secret].join("\n");

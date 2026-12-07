@@ -115,23 +115,20 @@ export async function getEffectivePeerBandwidth(peerId: string, db?: PoolClient)
   };
 }
 
-export async function applyPeerBandwidth(peerId: string, options: { force?: boolean } = {}) {
+export async function applyPeerBandwidth(peerId: string) {
   const peer = await loadPeer(peerId);
   if (!peer.client_ip) throw new Error("A client IP is required before bandwidth shaping can be configured.");
-  const router = await getRouter(peer.router_id);
-  const client = clientForRouter(router);
-  try {
-    const policy = await getEffectivePeerBandwidth(peerId);
-    const result = await applyPeerBandwidthRemote(client, { id: peer.id, name: peer.name, clientIp: peer.client_ip }, policy, options);
-    await persistBandwidthResult(undefined, peer.router_id, peer.id, policy, result);
-    return { ...result, policy };
-  } catch (error) {
-    const state = error instanceof BandwidthConflictError ? "conflict" : "error";
-    await query("UPDATE peers SET bandwidth_sync_state=$2,updated_at=now() WHERE id=$1", [peerId, state]).catch(() => undefined);
-    throw error;
-  } finally {
-    await client.close();
-  }
+  const policy = await getEffectivePeerBandwidth(peerId);
+  const {accountNeedsCap, getFairSharing, isWireGuardBandwidthReady, reconcileFairSharing} = await import("./fair-sharing");
+  const capped = await accountNeedsCap(peer.router_id,peerId);
+  await reconcileFairSharing(peer.router_id);
+  const cfg = await getFairSharing(peer.router_id);
+  if (cfg.lastError) throw new BandwidthConflictError(cfg.lastError);
+  if (capped && !await isWireGuardBandwidthReady(peer.router_id,peerId,peer.client_ip))
+    throw new BandwidthConflictError("RouterOS has not confirmed the WireGuard address in its account queue.");
+  const state = capped ? "synced" as const : "not_configured" as const;
+  await query("UPDATE peers SET bandwidth_sync_state=$2,bandwidth_source=$3 WHERE id=$1",[peerId,state,policy.source]);
+  return {state,action:"reconciled" as const,desired:null,remote:null,policy};
 }
 
 export async function applyPeerBandwidthRemote(
@@ -143,14 +140,7 @@ export async function applyPeerBandwidthRemote(
   const [initialQueues, queueTrees, mangleRules, filterRules] = await Promise.all([
     client.getSimpleQueues(), client.getQueueTrees(), client.getMangleRules(), client.getFilterRules(),
   ]);
-  let queues = initialQueues;
-  if (policy.uploadBps && policy.downloadBps && queues.some(queue => queue.comment.startsWith("wg-control:fair:") && queueTargetsIp(queue,peer.clientIp))) {
-    // Limit changes are already persisted. Drop this account from the fair group before installing its cap.
-    const { router_id } = await loadPeer(peer.id);
-    const { reconcileFairSharing } = await import("./fair-sharing");
-    await reconcileFairSharing(router_id);
-    queues = await client.getSimpleQueues();
-  }
+  const queues = initialQueues;
   const owner = queueOwnershipComment(peer.id);
   const owned = queues.filter((queue) => queue.comment.trim() === owner);
   const desired = desiredSimpleQueue(peer, policy);
@@ -287,6 +277,21 @@ export async function observeAllBandwidth() {
 
 async function observePeerWithQueues(peer:{id:string;router_id:string;name:string;client_ip:string|null},policy:EffectiveBandwidthPolicy,queues:RemoteSimpleQueue[],queueTrees:RemoteQueueTree[]=[],mangleRules:RemoteMangleRule[]=[],filterRules:RemoteFilterRule[]=[]){
   if(!peer.client_ip)return{state:"not_configured" as const,policy,desired:null,owned:[],conflicts:[]};
+  const {accountNeedsCap} = await import("./fair-sharing");
+  if (await accountNeedsCap(peer.router_id,peer.id)) {
+    const marker = `wg-control:fair:${peer.router_id}:cap-${peer.id}`;
+    const owned = queues.filter(queue=>queue.comment === marker);
+    const journal = (await query<{intended:Record<string,string>}>("SELECT intended FROM router_fair_queue_journals WHERE router_id=$1",[peer.router_id])).rows[0];
+    const {queueSignature} = await import("./fair-queues");
+    const queue = owned[0];
+    const verified = queue && !queue.invalid && !queue.disabled && !queue.unsupportedOptions?.length && owned.length === 1 && queueTargetsIp(queue,peer.client_ip)
+      && journal?.intended[marker] === queueSignature(queue);
+    const conflicts = queues.filter(q=>!q.disabled && !q.comment.startsWith(marker) && queueTargetsIp(q,peer.client_ip!)).map(conflictSummary);
+    const state = !queue ? "missing" : conflicts.length ? "conflict" : verified ? "synced" : "changed_externally";
+    await query("UPDATE peers SET bandwidth_sync_state=$2,bandwidth_source=$3 WHERE id=$1",[peer.id,state,policy.source]);
+    if (state === "synced") await query("UPDATE configuration_drifts SET resolved_at=now(),resolution='dismissed' WHERE object_type='bandwidth' AND object_id=$1 AND resolved_at IS NULL",[peer.id]);
+    return {state,policy,desired:null,owned,conflicts};
+  }
   const desired=desiredSimpleQueue({id:peer.id,name:peer.name,clientIp:peer.client_ip},policy);const owner=queueOwnershipComment(peer.id);
   const owned=queues.filter((queue)=>queue.comment.trim()===owner);const conflicts=[...queues.filter((queue)=>desired&&queue.comment.trim()!==owner&&queueTargetsIp(queue,peer.client_ip!)).map(conflictSummary),...(desired?advancedShapingConflicts(peer.client_ip,queueTrees,mangleRules):[]),...(desired?enabledFastTrackRules(filterRules, peer.client_ip):[])];
   const state=conflicts.length?"conflict":owned.length>1?"duplicate":desired&&!owned.length?"missing":!desired&&owned.length?"changed_externally":desired&&owned[0]&&!queueMatchesDesired(owned[0],desired)?"changed_externally":"synced";

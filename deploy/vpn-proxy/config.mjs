@@ -46,6 +46,9 @@ export function validateGrants(grants, allowed) {
     if (!grant || !uuid.test(grant.id) || !uuid.test(grant.uuid) || !protocols.includes(grant.protocol) || ids.has(grant.id))
       throw Error("Invalid or duplicated proxy grant.");
     ids.add(grant.id);
+    if ((grant.requiresPolicy != null && typeof grant.requiresPolicy !== "boolean") ||
+        (grant.expiresAt != null && (!grant.requiresPolicy || !Number.isFinite(Date.parse(grant.expiresAt)))))
+      throw Error("Invalid account policy.");
     if (grant.accountId != null && !uuid.test(grant.accountId)) throw Error("Invalid proxy account.");
     if (grant.egressIp != null && (!uuid.test(grant.accountId) || !allowed.includes(grant.egressIp)))
       throw Error("Panel assigned an unavailable subscriber egress address.");
@@ -90,7 +93,8 @@ export function routing(grants) {
 export function coreConfig(egressIps) {
   return {
     log:{loglevel:"warning", access:"none"},
-    api:{tag:"api", listen:"127.0.0.1:10085", services:["HandlerService","RoutingService"]},
+    api:{tag:"api", listen:"127.0.0.1:10085", services:["HandlerService","RoutingService","StatsService"]},
+    stats:{}, policy:{levels:{"0":{statsUserUplink:true,statsUserDownlink:true}}},
     inbounds:protocols.map(protocol => inbound(protocol)),
     // Unclassified traffic must never silently acquire the shared management address.
     outbounds:[

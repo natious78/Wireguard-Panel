@@ -1,5 +1,6 @@
 import type { Metadata, Viewport } from "next";
 import "./globals.css";
+import "./accounts.css";
 import { PwaRuntime } from "@/components/pwa";
 
 export const metadata: Metadata = {

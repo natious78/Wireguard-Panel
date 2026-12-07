@@ -3,7 +3,8 @@ import { query, withTransaction } from "@/lib/db";
 import { logFault, logRecovery } from "@/lib/logger";
 import { redactError } from "@/lib/security";
 import { clientForRouter, getRouter } from "./router-repository";
-import { remotePeerFingerprint } from "./routeros";
+import { recordAccountTraffic } from "./account-policy";
+import { reconcileWireguardPolicy } from "./wireguard-policy";
 import type { RemoteWireGuardPeer, RouterOsClient } from "./routeros";
 import { counterDelta, quotaPeriodWindow, type QuotaPeriod, type QuotaPolicy } from "./quota";
 import { getPerformancePolicy, getQuotaPolicy, getStatusThresholds, type StatusThresholds } from "./settings";
@@ -25,6 +26,7 @@ type AccountingPeer = {
   period_tx_bytes: string;
   lifetime_rx_bytes: string;
   lifetime_tx_bytes: string;
+  last_counter_observed_at: Date | null;
   last_observed_rx_bytes: string | null;
   last_observed_tx_bytes: string | null;
   quota_reached_at: Date | null;
@@ -33,13 +35,6 @@ type AccountingPeer = {
   last_traffic_snapshot_at: Date | null;
 };
 
-type Observation = {
-  peer: AccountingPeer;
-  used: bigint;
-  limit: bigint | null;
-  rolled: boolean;
-  previousUsed: bigint;
-};
 
 export async function pollRouterTraffic(routerId: string) {
   let client:RouterOsClient|undefined;
@@ -57,13 +52,13 @@ export async function pollRouterTraffic(routerId: string) {
       query<AccountingPeer>("SELECT * FROM peers WHERE router_id=$1 ORDER BY id", [routerId]),
     ]);
     for (const local of localPeers.rows) {
-      const remote = remotePeers.find((item) => item.id === local.remote_id || item.publicKey === local.public_key);
+      const remote = remotePeers.find((item) => item.publicKey === local.public_key);
       if (!remote) continue;
       try {
-        const result = await recordObservation(local.id, remote, policy, thresholds, performance.rawTrafficSampleSeconds);
+        if (!await recordObservation(local.id, remote, policy, thresholds, performance.rawTrafficSampleSeconds,attemptedAt)) continue;
         observed += 1;
         logRecovery(`traffic-peer:${local.id}`, "Peer traffic accounting recovered", { peer: local.name });
-        const action = await enforceObservation(client, remote, result);
+        const action = await reconcileWireguardPolicy(router.id,local.id,client,remote);
         if (action === "disabled") disabled += 1;
         if (action === "reenabled") reenabled += 1;
       } catch (error) {
@@ -86,17 +81,21 @@ export async function pollRouterTraffic(routerId: string) {
   } finally { await client?.close(); }
 }
 
-async function recordObservation(peerId: string, remote: RemoteWireGuardPeer, policy: QuotaPolicy, thresholds:StatusThresholds, rawTrafficSampleSeconds:number): Promise<Observation> {
-  const now = new Date();
+async function recordObservation(peerId:string,remote:RemoteWireGuardPeer,policy:QuotaPolicy,thresholds:StatusThresholds,
+  rawTrafficSampleSeconds:number,now:Date) {
   return withTransaction(async (db) => {
     const locked = await db.query<AccountingPeer>("SELECT * FROM peers WHERE id=$1 FOR UPDATE", [peerId]);
     const peer = locked.rows[0];
     if (!peer) throw new Error("Peer disappeared during traffic accounting.");
+    // Ignore delayed snapshots from overlapping polls or the old side of a router move.
+    if (peer.last_counter_observed_at && peer.last_counter_observed_at>now) return false;
 
     const previousRx = peer.last_observed_rx_bytes === null ? null : BigInt(peer.last_observed_rx_bytes);
     const previousTx = peer.last_observed_tx_bytes === null ? null : BigInt(peer.last_observed_tx_bytes);
     const deltaRx = counterDelta(previousRx, remote.rxBytes);
     const deltaTx = counterDelta(previousTx, remote.txBytes);
+    await recordAccountTraffic(db,peer.router_id,peer.id,deltaRx,deltaTx,now,remote.lastHandshakeParseValid?remote.lastHandshakeAt:null);
+    await db.query("SELECT set_config('wg.policy_mirror','on',true)");
     const previousUsed = BigInt(peer.period_rx_bytes) + BigInt(peer.period_tx_bytes);
     let periodRx = BigInt(peer.period_rx_bytes);
     let periodTx = BigInt(peer.period_tx_bytes);
@@ -135,7 +134,7 @@ async function recordObservation(peerId: string, remote: RemoteWireGuardPeer, po
     const reached = Boolean(limit && used >= limit);
 
     const consideredOnline=Boolean(remote.lastHandshakeAt&&now.getTime()-remote.lastHandshakeAt.getTime()<=thresholds.onlineSeconds*1000);
-    const updated = await db.query<AccountingPeer>(
+    await db.query(
       `UPDATE peers SET rx_bytes=$2,tx_bytes=$3,last_observed_rx_bytes=$2,last_observed_tx_bytes=$3,
        last_counter_observed_at=$4,
        last_handshake_at=CASE WHEN $14 AND $5::timestamptz IS NOT NULL THEN GREATEST(COALESCE(last_handshake_at,$5),$5) ELSE last_handshake_at END,
@@ -148,7 +147,7 @@ async function recordObservation(peerId: string, remote: RemoteWireGuardPeer, po
        quota_usage_when_disabled=CASE WHEN $13 THEN NULL ELSE quota_usage_when_disabled END,
        quota_bypass_until=CASE WHEN $13 THEN NULL ELSE quota_bypass_until END,
        last_synced_at=$4,updated_at=now()
-       WHERE id=$1 RETURNING *`,
+       WHERE id=$1`,
       [peer.id, remote.rxBytes.toString(), remote.txBytes.toString(), now, remote.lastHandshakeAt,
         periodRx.toString(), periodTx.toString(), lifetimeRx.toString(), lifetimeTx.toString(),
         periodStart, periodEnd, reached, rolled,remote.lastHandshakeParseValid,consideredOnline,remote.lastHandshakeRaw,remote.disabled],
@@ -164,56 +163,10 @@ async function recordObservation(peerId: string, remote: RemoteWireGuardPeer, po
       );
       await db.query("UPDATE peers SET last_traffic_snapshot_at=$2 WHERE id=$1",[peer.id,now]);
     }
-    return { peer: updated.rows[0], used, limit, rolled, previousUsed };
+    return true;
   });
 }
 
-async function enforceObservation(client: RouterOsClient, remote: RemoteWireGuardPeer, observation: Observation) {
-  const { peer, used, limit, rolled } = observation;
-  let didReenable=false;
-  if (rolled && peer.disabled && peer.disabled_reason === "quota") {
-    await setRemoteQuotaState(client, remote, peer, false);
-    await systemAudit("peer_quota_auto_reenabled", peer.id, "success", { period: peer.quota_period, usageBytes: used.toString() });
-    remote.disabled = false;
-    peer.disabled = false;
-    peer.disabled_reason = null;
-    didReenable=true;
-  }
-  if (!limit || used < limit) {
-    if (peer.disabled && peer.disabled_reason === "quota") {
-      await setRemoteQuotaState(client, remote, peer, false);
-      await systemAudit("peer_quota_auto_reenabled", peer.id, "success", { reason: "usage_below_limit", usageBytes: used.toString(), limitBytes: limit?.toString() ?? null });
-      return "reenabled" as const;
-    }
-    return didReenable ? "reenabled" as const : "none" as const;
-  }
-  const bypassActive = peer.quota_bypass_until && new Date(peer.quota_bypass_until) > new Date();
-  if (bypassActive || peer.expired || (peer.disabled && peer.disabled_reason !== "quota")) return "none" as const;
-  if (peer.disabled && peer.disabled_reason === "quota") return "none" as const;
-  if (remote.disabled && !peer.disabled) return "none" as const;
-  await setRemoteQuotaState(client, remote, peer, true, used);
-  await systemAudit("peer_quota_reached", peer.id, "warning", {
-    period: peer.quota_period,
-    configuredLimitBytes: limit.toString(),
-    usageWhenDisabledBytes: used.toString(),
-    overshootBytes: (used - limit).toString(),
-  });
-  return "disabled" as const;
-}
-
-async function setRemoteQuotaState(client: RouterOsClient, remote: RemoteWireGuardPeer, peer: AccountingPeer, disabled: boolean, used?: bigint) {
-  await client.updatePeer(remote.id, { disabled });
-  const observed = { ...remote, disabled };
-  await query(
-    `UPDATE peers SET disabled=$2,disabled_reason=$3,
-     quota_usage_when_disabled=CASE WHEN $2 THEN $4::bigint ELSE NULL END,
-     quota_bypass_until=CASE WHEN $2 THEN NULL ELSE quota_bypass_until END,
-     remote_fingerprint=$5,last_remote_state=$6,conflict_type=NULL,conflict_details=NULL,last_synced_at=now(),updated_at=now()
-     WHERE id=$1`,
-    [peer.id, disabled, disabled ? "quota" : null, used?.toString() ?? null,
-      remotePeerFingerprint(observed), JSON.stringify(serializeRemote(observed))],
-  );
-}
 
 async function archivePeriod(db: PoolClient, peer: AccountingPeer, reason: "scheduled" | "manual" | "configuration_changed" | "limit_removed", endedAt: Date) {
   if (!peer.quota_period || !peer.quota_period_started_at) return;
@@ -226,13 +179,6 @@ async function archivePeriod(db: PoolClient, peer: AccountingPeer, reason: "sche
   );
 }
 
-function serializeRemote(remote: RemoteWireGuardPeer) {
-  return { ...remote, lastHandshakeAt: remote.lastHandshakeAt?.toISOString() ?? null, rxBytes: remote.rxBytes.toString(), txBytes: remote.txBytes.toString() };
-}
-
-async function systemAudit(action: string, peerId: string, result: "success" | "failure" | "warning", details: Record<string, unknown>) {
-  await query(`INSERT INTO audit_logs(username,action,peer_id,result,details) VALUES('system',$1,$2,$3,$4)`, [action, peerId, result, JSON.stringify(details)]);
-}
 
 async function systemAuditWithClient(db: PoolClient, action: string, peerId: string, result: "success" | "failure" | "warning", details: Record<string, unknown>) {
   await db.query(`INSERT INTO audit_logs(username,action,peer_id,result,details) VALUES('system',$1,$2,$3,$4)`, [action, peerId, result, JSON.stringify(details)]);

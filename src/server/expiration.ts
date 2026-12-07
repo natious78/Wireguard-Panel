@@ -1,29 +1,19 @@
-import { query } from "@/lib/db";
-import { redactError } from "@/lib/security";
-import { setPeerEnabled } from "./peer-service";
+import { query, withTransaction } from "@/lib/db";
+import { rollAccountPeriod } from "./account-policy";
+import { reconcileWireguardPolicy } from "./wireguard-policy";
 
 export async function enforceExpirations() {
-  const result = await query<{ id: string; name: string }>(
-    `SELECT id,name FROM peers WHERE expires_at IS NOT NULL AND expires_at <= now() AND expired=false`,
-  );
-  let disabled = 0;
-  let failed = 0;
+  const due=await query<{router_id:string;account_id:string}>("SELECT p.router_id,p.account_id FROM vpn_account_policies p JOIN vpn_accounts a ON a.router_id=p.router_id AND a.id=p.account_id WHERE p.quota_period_ends_at<=now()");
+  for (const p of due.rows) await withTransaction(db=>rollAccountPeriod(db,p.router_id,p.account_id));
+  const result=await query<{id:string;router_id:string}>(`SELECT p.id,p.router_id FROM peers p JOIN vpn_account_policy_status s
+    ON s.router_id=p.router_id AND s.account_id=p.id WHERE p.remote_id IS NOT NULL AND
+    ((s.blocked_reason IS NOT NULL AND (p.remote_disabled IS DISTINCT FROM true OR p.disabled_reason IN ('quota','expired') AND p.disabled_reason<>s.blocked_reason))
+    OR p.disabled_reason='bandwidth' OR (s.bandwidth_mode='custom' AND s.bandwidth_verified_at IS NULL)
+    OR (s.blocked_reason IS NULL AND p.disabled_reason IN ('quota','expired')) OR s.wg_policy_error IS NOT NULL)`);
+  let disabled=0,failed=0;
   for (const peer of result.rows) {
-    try {
-      await query("UPDATE peers SET expired=true,updated_at=now() WHERE id=$1", [peer.id]);
-      await setPeerEnabled(peer.id, false, "expired");
-      await query(
-        `INSERT INTO audit_logs(username,action,peer_id,result,details) VALUES('system','peer_expired',$1,'success',$2)`,
-        [peer.id, JSON.stringify({ name: peer.name })],
-      );
-      disabled += 1;
-    } catch (error) {
-      await query(
-        `INSERT INTO audit_logs(username,action,peer_id,result,details) VALUES('system','peer_expiration_failed',$1,'failure',$2)`,
-        [peer.id, JSON.stringify({ error: redactError(error) })],
-      );
-      failed += 1;
-    }
+    try { if (await reconcileWireguardPolicy(peer.router_id,peer.id)==="disabled") disabled++; }
+    catch { failed++; }
   }
-  return { checked: result.rowCount ?? 0, disabled, failed };
+  return {checked:result.rowCount??0,disabled,failed};
 }

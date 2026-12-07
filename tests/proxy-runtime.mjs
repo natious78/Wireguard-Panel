@@ -20,7 +20,8 @@ const grants = ["vless", "vmess", "vless"].map((protocol,i) => ({
   id:randomUUID(), uuid:randomUUID(), protocol, accountId:i === 2 ? accountB : accountA,
   egressIp:aliasIps[i === 2 ? 1 : 0]
 }));
-let desired = grants, acknowledged = null;
+let desired = grants, acknowledged = null, panelUnavailable = false;
+const samples = new Map();
 const server = createServer(async (req, res) => {
   if (req.url !== "/api/vpn-agent" || req.headers.authorization !== "Bearer " + token) {
     res.writeHead(401).end();
@@ -31,7 +32,17 @@ const server = createServer(async (req, res) => {
   const report = JSON.parse(body);
   assert.deepEqual(report.egressIps, aliasIps, "verified local subscriber addresses");
   assert.deepEqual(report.appliedEgress, Object.fromEntries(grants.filter(g => g.egressIp && report.applied.includes(g.id)).map(g => [g.id, g.egressIp])));
+  assert.equal(report.statsVersion,1);
+  for (const sample of report.usage) {
+    const key = sample.grantId + ":" + sample.epoch;
+    assert.ok(grants.some(g=>g.id === sample.grantId));
+    const previous = samples.get(key);
+    if (previous) assert.ok(BigInt(sample.rxBytes)>=BigInt(previous.rxBytes) && BigInt(sample.txBytes)>=BigInt(previous.txBytes));
+    samples.set(key, sample);
+  }
+  res.setHeader("X-VPN-Stats-Version","1");
   acknowledged = report.applied;
+  if (panelUnavailable) { res.writeHead(503).end();return; }
   res.setHeader("content-type", "application/json");
   res.end(JSON.stringify(desired));
 });
@@ -53,7 +64,8 @@ if (originIp) {
   origin = createServer((req, res) => {
     res.setHeader("Connection", "close");
     const data = marker + ":" + req.socket.remoteAddress;
-    if (req.url === "/hold") res.write(data);
+    if (req.url === "/usage") res.end(Buffer.alloc(16384,35));
+    else if (req.url === "/hold") res.write(data);
     else res.end(data);
   });
   origin.listen(0, originIp);
@@ -80,7 +92,7 @@ if (originIp) {
 }
 
 async function check() {
-  const expected = desired.map(grant => grant.id).sort();
+  const expected = (panelUnavailable ? [] : desired.filter(g=>!g.expiresAt || Date.parse(g.expiresAt)>Date.now())).map(g=>g.id).sort();
   const deadline = Date.now() + 25000;
   while (Date.now() < deadline && JSON.stringify(acknowledged?.slice().sort()) !== JSON.stringify(expected)) {
     await delay(200);
@@ -110,11 +122,21 @@ async function check() {
 try {
   await check();
   console.log("Both accounts provisioned. VLESS and VMess client connections verified.");
+  if (origin) {
+    for (let i=0;i<grants.length;i++) {
+      const transfer = await fetch("http://127.0.0.1:"+(11100+i)+"/usage",{signal:AbortSignal.timeout(3500)});
+      assert.equal((await transfer.arrayBuffer()).byteLength,16384);
+    }
+    const finish = Date.now()+15000;
+    const measured = g=>[...samples.values()].some(s=>s.grantId===g.id && BigInt(s.rxBytes)>0n && BigInt(s.txBytes)>=16384n);
+    while (!grants.every(measured) && Date.now()<finish) await delay(200);
+    assert.ok(grants.every(measured),"Xray reports actual uploaded and downloaded bytes for each individual grant");
+  }
   desired = grants.slice(1);
   await check();
   console.log("VLESS revoked while VMess remains provisioned.");
   let drained;
-  if (origin && aliasIps.length) {
+  if (origin) {
     const stream = await fetch("http://127.0.0.1:11101/hold", {signal:AbortSignal.timeout(20000)});
     const reader = stream.body.getReader();
     assert.ok(!(await reader.read()).done);
@@ -129,6 +151,21 @@ try {
   desired = [];
   await check();
   console.log("Bulk revocation confirmed for both accounts.");
+  desired = [{...grants[0],requiresPolicy:true,expiresAt:new Date(Date.now()+18000).toISOString()}];
+  await check();
+  await delay(Math.max(0,Date.parse(desired[0].expiresAt)-Date.now()+100));
+  await check();
+  console.log("The companion independently rejected a past expiration even while the panel kept returning the grant.");
+  desired = [{...grants[0],requiresPolicy:true}];
+  await check(); panelUnavailable = true;
+  // A full check consumes several seconds for rejected requests; the agent starts an empty core before each poll.
+  const outageDeadline=Date.now()+20000;
+  while (acknowledged.length && Date.now()<outageDeadline) await delay(250);
+  assert.equal(acknowledged.length,0);
+  const rejected = await fetch("http://127.0.0.1:11100", {signal:AbortSignal.timeout(3500)}).then(r=>r.text()).catch(()=>null);
+  assert.ok(!rejected?.startsWith(marker),"metered account must fail closed when reporting fails");
+  panelUnavailable = false; await check();
+  console.log("A metered grant stopped on panel outage and recovered after contact resumed.");
 } finally {
   if (client) { client.kill(); await clientExit; }
   if (origin) origin.close();

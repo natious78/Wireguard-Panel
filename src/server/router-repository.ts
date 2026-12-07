@@ -1,4 +1,5 @@
 import { query } from "@/lib/db";
+import type { PoolClient } from "pg";
 import { decryptSecret } from "@/lib/security";
 import { createRouterClient } from "./routeros";
 
@@ -21,8 +22,9 @@ export type RouterRow = {
   default_bandwidth_mode:"global"|"unlimited"|"custom";default_download_bps:string|null;default_upload_bps:string|null;default_expiration_days:number|null;
 };
 
-export async function getRouter(id: string) {
-  const result = await query<RouterRow>("SELECT * FROM routers WHERE id = $1", [id]);
+export async function getRouter(id:string,db?:PoolClient) {
+  const sql="SELECT * FROM routers WHERE id=$1";
+  const result=db?await db.query<RouterRow>(sql,[id]):await query<RouterRow>(sql,[id]);
   const router = result.rows[0];
   if (!router) throw new Error("Router not found.");
   return router;

@@ -1,7 +1,7 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { LoaderCircle, LogIn } from "lucide-react";
 import { api } from "@/lib/client-api";
 import { InstallPrompt } from "./pwa";
@@ -10,8 +10,10 @@ export function LoginForm() {
   const router = useRouter();
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
+  const [ready, setReady] = useState(false);
+  useEffect(() => setReady(true), []);
   return <>
-    <form className="form" onSubmit={async (event) => {
+    <form method="post" className="form" onSubmit={async (event) => {
       event.preventDefault(); setError(""); setLoading(true);
       const data = new FormData(event.currentTarget);
       try {
@@ -23,7 +25,7 @@ export function LoginForm() {
       <div className="form-group"><label className="label" htmlFor="username">Username</label><input className="field" id="username" name="username" autoComplete="username" required autoFocus /></div>
       <div className="form-group"><label className="label" htmlFor="password">Password</label><input className="field" id="password" name="password" type="password" autoComplete="current-password" required /></div>
       {error && <div className="form-message form-message-error" role="alert">{error}</div>}
-      <button className="button button-primary" disabled={loading}>{loading ? <LoaderCircle className="spin" size={18} /> : <LogIn size={18} />}{loading ? "Signing in…" : "Sign in"}</button>
+      <button className="button button-primary" disabled={!ready || loading}>{loading ? <LoaderCircle className="spin" size={18} /> : <LogIn size={18} />}{loading ? "Signing in…" : "Sign in"}</button>
     </form>
     <InstallPrompt />
   </>;

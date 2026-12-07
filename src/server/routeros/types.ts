@@ -64,6 +64,7 @@ export type RemoteSimpleQueue = {
   limitAt?: string;
   priority?: string;
   packetMarks?: string;
+  unsupportedOptions?: string[];
   id:string;
   name:string;
   target:string;
@@ -121,6 +122,8 @@ export interface RouterOsClient {
   getQueueTypes(): Promise<Record<string, string>[]>;
   listPppSecrets(): Promise<Record<string,string>[]>;
   createPppSecret(input: PppSecret): Promise<void>;
+  setPppSecretPolicy(id:string, disabled:boolean, comment:string): Promise<void>;
+  getInterfaceCounters(): Promise<Record<string,string>[]>;
   listPppSessions(): Promise<Record<string,string>[]>;
   disconnectPppSession(id: string): Promise<void>;
   deletePppSecret(id: string): Promise<void>;

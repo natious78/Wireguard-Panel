@@ -9,6 +9,7 @@ import { query, withTransaction } from "@/lib/db";
 import { bandwidthBpsFromInput, peerCreateSchema, quotaBytesFromInput } from "@/lib/validation";
 import { createPeer } from "@/server/peer-service";
 import QRCode from "qrcode";
+import {accountPolicyInput,reserveAccountPolicy} from "@/server/account-policy";
 import { pppOptions, accessCredential, createGrants, grantInput, reconcilePpp, revokeGrant, UnavailableServiceError } from "@/server/vpn-access";
 
 export async function POST(req: NextRequest) {
@@ -45,6 +46,16 @@ export async function POST(req: NextRequest) {
           || (body.existingAccount === true && !existing.length)) {
         return fail("The account changed. Reopen it under VPN access.", 409);
       }
+      if(body.policy != null && body.existingAccount === true) return fail("Use the account policy editor to change existing limits.",422);
+      const legacyRates=wireguard ? bandwidthBpsFromInput(wireguard) : null;
+      const initial=accountPolicyInput.parse(body.policy ?? {
+        quotaLimitBytes:wireguard ? quotaBytesFromInput(wireguard)?.toString() ?? null : null,
+        quotaPeriod:wireguard?.quotaEnabled ? wireguard.quotaPeriod : null,
+        expiresAt:wireguard?.expiresAt?.toISOString() ?? null,bandwidthMode:wireguard?.bandwidthMode==="profile"?"default":wireguard?.bandwidthMode??"default",
+        downloadLimitBps:wireguard?.bandwidthMode==="custom"?legacyRates?.downloadLimitBps?.toString():null,
+        uploadLimitBps:wireguard?.bandwidthMode==="custom"?legacyRates?.uploadLimitBps?.toString():null,
+      });
+      if(!existing.length) await reserveAccountPolicy(account.routerId,account.requestId,initial);
       if (account.protocols.length) result = await createGrants(account);
       if (wireguard) {
         const quotaBytes = quotaBytesFromInput(wireguard);

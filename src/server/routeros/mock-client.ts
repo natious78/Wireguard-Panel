@@ -19,7 +19,9 @@ export class MockRouterOsClient implements RouterOsClient{
  async deletePppBinding(service:PppService,id:string){const index=bindings.findIndex(item=>item.service===service&&item[".id"]===id);if(index>=0)bindings.splice(index,1);}
  async getQueueTypes(){return ["upload","download"].map(dir=>({name:"pcq-"+dir+"-default",kind:"pcq","pcq-rate":"0","pcq-classifier":dir==="upload"?"src-address":"dst-address","pcq-src-address-mask":"32","pcq-dst-address-mask":"32"}));}
  listPppSecrets() {return Promise.resolve(structuredClone(pppSecrets));}
- async createPppSecret({name,comment,service,profile}: PppSecret) {if(pppSecrets.some(row=>row.name===name)) throw Error("Already exists"); pppSecrets.push({".id":randomUUID(),name,comment,service,profile});}
+ async createPppSecret({name,comment,service,profile,disabled}: PppSecret) {if(pppSecrets.some(row=>row.name===name)) throw Error("Already exists"); pppSecrets.push({".id":randomUUID(),name,comment,service,profile,disabled:disabled?"true":"false"});}
+ async setPppSecretPolicy(id:string,disabled:boolean,comment:string){const row=pppSecrets.find(r=>r[".id"]===id);if(!row)throw Error("No such secret");Object.assign(row,{disabled:disabled?"true":"false",comment});}
+ async getInterfaceCounters():Promise<Record<string,string>[]>{return [];}
  async listPppSessions():Promise<Record<string,string>[]>{return [];}
  async disconnectPppSession(id:string){void id;}
  async deletePppSecret(id: string) {const i=pppSecrets.findIndex(row=>row[".id"]===id);if(i>=0)pppSecrets.splice(i,1);}

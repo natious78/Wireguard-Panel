@@ -1,3 +1,4 @@
+import type { PoolClient } from "pg";
 import { query, withTransaction } from "@/lib/db";
 import { applyPeerBandwidth } from "./bandwidth-service";
 import { failOperation, finishOperation, operationStep, startOperation } from "./operations";
@@ -19,7 +20,7 @@ export async function setPeerBandwidthPolicy(peerId:string,input:BandwidthPolicy
         input.mode==="custom"?input.uploadBps?.toString()??null:null,input.mode==="custom"?input.burstDownloadBps?.toString()??null:null,
         input.mode==="custom"?input.burstUploadBps?.toString()??null:null,input.mode==="custom"?input.burstTimeSeconds??null:null]);
     await operationStep(operationId,"application_policy","succeeded");
-    const result=await applyPeerBandwidth(peerId,{force:true});
+    const result=await applyPeerBandwidth(peerId);
     await operationStep(operationId,"router_queue","succeeded",{action:result.action,source:result.policy.source});
     await finishOperation(operationId,"completed");return result;
   }catch(error){await query("UPDATE peers SET bandwidth_sync_state='error',lifecycle_status='needs_reconciliation',updated_at=now() WHERE id=$1",[peerId]).catch(()=>undefined);await failOperation(operationId,error,"needs_reconciliation").catch(()=>undefined);throw error}
@@ -31,9 +32,8 @@ export async function updateGlobalBandwidth(input:{mode:"unlimited"|"custom";dow
   const prepared=await withTransaction(async db=>{
     const currentResult=await db.query<{value:{mode?:string;downloadBps?:string|number|null;uploadBps?:string|number|null}}>("SELECT value FROM settings WHERE key='bandwidth_defaults' FOR UPDATE");
     const current=currentResult.rows[0]?.value??{mode:"unlimited",downloadBps:null,uploadBps:null};
-    const affected=await db.query<{id:string;name:string}>(`SELECT p.id,p.name FROM peers p JOIN routers r ON r.id=p.router_id LEFT JOIN peer_profiles pp ON pp.id=p.profile_id
-      WHERE p.bandwidth_mode='default' AND p.bandwidth_profile_id IS NULL AND pp.bandwidth_profile_id IS NULL AND r.default_bandwidth_mode='global' ORDER BY p.name FOR UPDATE OF p`);
-    if(input.applyExisting&&input.expectedPeerCount!==affected.rows.length)throw new Error(`The affected peer count changed to ${affected.rows.length}. Review the preview and confirm again.`);
+    const affected = {rows:await globalBandwidthAffectedAccounts(db)};
+    if(input.applyExisting&&input.expectedPeerCount!==affected.rows.length)throw new Error(`The affected account count changed to ${affected.rows.length}. Review the preview and confirm again.`);
     const unchanged=current.mode===next.mode&&String(current.downloadBps??"")===String(next.downloadBps??"")&&String(current.uploadBps??"")===String(next.uploadBps??"");
     if(unchanged)return{affected:affected.rows,retained:0,unchanged:true};
 
@@ -41,7 +41,11 @@ export async function updateGlobalBandwidth(input:{mode:"unlimited"|"custom";dow
     // previous effective policy before the global value changes, so their desired
     // RouterOS queue cannot silently change on the next reconciliation pass.
     if(!input.applyExisting&&affected.rows.length){
-      const ids=affected.rows.map(peer=>peer.id);
+      const ids=affected.rows.filter(a=>a.peer_id).map(a=>a.id);
+      for (const account of affected.rows.filter(a=>!a.peer_id)) {
+        await db.query(`UPDATE vpn_account_policies SET bandwidth_mode=$3,download_limit_bps=$4,upload_limit_bps=$5 WHERE router_id=$1 AND account_id=$2`,
+          [account.router_id,account.id,current.mode==="custom"?"custom":"unlimited",current.downloadBps ?? null,current.uploadBps ?? null]);
+      }
       if(current.mode==="custom"&&current.downloadBps&&current.uploadBps){
         await db.query(`UPDATE peers SET bandwidth_mode='custom',bandwidth_source='peer',bandwidth_profile_id=NULL,
           download_limit_bps=$2,upload_limit_bps=$3,burst_download_bps=NULL,burst_upload_bps=NULL,
@@ -54,20 +58,39 @@ export async function updateGlobalBandwidth(input:{mode:"unlimited"|"custom";dow
           WHERE id=ANY($1::uuid[])`,[ids]);
       }
     }
+    if(input.applyExisting) {
+      for (const account of affected.rows) {
+        await db.query("UPDATE vpn_account_policies SET bandwidth_verified_at=NULL,bandwidth_bound_grants='{}' WHERE router_id=$1 AND account_id=$2",[account.router_id,account.id]);
+        await db.query("UPDATE vpn_fair_egress SET ready=false WHERE router_id=$1 AND account_id=$2",[account.router_id,account.id]);
+      }
+    }
     await db.query(`INSERT INTO settings(key,value,updated_by,updated_at) VALUES('bandwidth_defaults',$1,$2,now())
       ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_by=excluded.updated_by,updated_at=now()`,[JSON.stringify(next),userId]);
     return{affected:affected.rows,retained:input.applyExisting?0:affected.rows.length,unchanged:false};
   });
   if(prepared.unchanged||!input.applyExisting)return{affected:prepared.affected.length,updated:0,retained:prepared.retained,failed:[]};
   const failed:Array<{id:string;error:string}>=[];let updated=0;
-  for(const peer of prepared.affected){try{await applyPeerBandwidth(peer.id,{force:true});updated+=1}catch(error){failed.push({id:peer.id,error:error instanceof Error?error.message:"Bandwidth update failed"})}}
+  const {reconcileFairSharing,getFairSharing} = await import("./fair-sharing");
+  for (const routerId of new Set(prepared.affected.map(account=>account.router_id))) {
+    await reconcileFairSharing(routerId);
+    const routerError = (await getFairSharing(routerId)).lastError;
+    for (const account of prepared.affected.filter(row=>row.router_id===routerId)) {
+      const problem = routerError ?? (await query<{bandwidth_error:string|null}>("SELECT bandwidth_error FROM vpn_account_policies WHERE router_id=$1 AND account_id=$2",[routerId,account.id])).rows[0]?.bandwidth_error;
+      if (problem) failed.push({id:account.id,error:problem}); else updated++;
+    }
+  }
   return{affected:prepared.affected.length,updated,retained:0,failed};
 }
 
-export async function peersUsingGlobalDefault(){
-  const result=await query<{id:string;name:string}>(`SELECT p.id,p.name FROM peers p JOIN routers r ON r.id=p.router_id LEFT JOIN peer_profiles pp ON pp.id=p.profile_id
-    WHERE p.bandwidth_mode='default' AND p.bandwidth_profile_id IS NULL AND pp.bandwidth_profile_id IS NULL AND r.default_bandwidth_mode='global' ORDER BY p.name`);return result.rows;
+export async function globalBandwidthAffectedAccounts(db?:PoolClient) {
+  const result = await (db?.query.bind(db) ?? query)<{id:string;router_id:string;name:string;peer_id:string|null}>(`SELECT a.id,a.router_id,a.name,a.peer_id
+    FROM vpn_accounts a JOIN vpn_account_policies v ON v.router_id=a.router_id AND v.account_id=a.id JOIN routers r ON r.id=a.router_id
+    LEFT JOIN peers p ON p.id=a.peer_id LEFT JOIN peer_profiles pp ON pp.id=p.profile_id WHERE v.bandwidth_mode='default'
+    AND (a.peer_id IS NULL OR (p.bandwidth_mode='default' AND p.bandwidth_profile_id IS NULL AND pp.bandwidth_profile_id IS NULL))
+    AND r.default_bandwidth_mode='global' ORDER BY a.name,a.id ${db ? "FOR UPDATE OF v" : ""}`);
+  return result.rows;
 }
+
 
 export async function saveRouterDefaults(routerId:string,input:{interfaceId?:string|null;poolId?:string|null;dns?:string|null;clientAllowedIps?:string|null;endpoint?:string|null;mtu?:number|null;keepalive?:number|null;quotaBytes?:bigint|null;quotaPeriod?:string|null;bandwidthMode:"global"|"unlimited"|"custom";downloadBps?:bigint|null;uploadBps?:bigint|null;expirationDays?:number|null}){
   if(input.interfaceId){const row=await query("SELECT id FROM wireguard_interfaces WHERE id=$1 AND router_id=$2",[input.interfaceId,routerId]);if(!row.rowCount)throw new Error("Default interface does not belong to this router.")}

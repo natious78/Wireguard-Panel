@@ -1,4 +1,5 @@
 import { query } from "@/lib/db";
+import type { PoolClient } from "pg";
 import { env } from "@/lib/env";
 import type { QuotaPolicy } from "./quota";
 
@@ -8,9 +9,10 @@ export async function getStatusThresholds():Promise<StatusThresholds>{
 }
 
 const DEFAULT_QUOTA_POLICY: QuotaPolicy = { timezone: "UTC", weekStartsOn: 1, monthlyResetDay: 1 };
-export async function getQuotaPolicy(): Promise<QuotaPolicy> {
+export async function getQuotaPolicy(db?:PoolClient): Promise<QuotaPolicy> {
   try {
-    const result = await query<{ value: QuotaPolicy }>("SELECT value FROM settings WHERE key='quota_policy'");
+    const statement="SELECT value FROM settings WHERE key='quota_policy'";
+    const result = db ? await db.query<{ value: QuotaPolicy }>(statement) : await query<{ value: QuotaPolicy }>(statement);
     const value = result.rows[0]?.value;
     return value && typeof value.timezone === "string" && Number.isInteger(value.weekStartsOn) && Number.isInteger(value.monthlyResetDay)
       ? value

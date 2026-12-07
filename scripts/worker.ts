@@ -4,6 +4,7 @@ import { log, logFault, logRecovery, setLogLevel } from "../src/lib/logger";
 import { redactError } from "../src/lib/security";
 import { enforceExpirations } from "../src/server/expiration";
 import { syncRouter } from "../src/server/sync";
+import { pollPppUsageAndPolicy } from "../src/server/ppp-accounting";
 import { pollAllRouterTraffic } from "../src/server/traffic-accounting";
 import { updateWorkerHealth } from "../src/server/operations";
 import { observeAllBandwidth } from "../src/server/bandwidth-service";
@@ -83,6 +84,7 @@ async function main() {
     {name:"router_health",intervalMs:()=>performance.routerHealthSeconds*1000,nextAt:now,run:pollAllRouterHealth},
     {name:"router_sync",intervalMs:()=>performance.syncIntervalSeconds*1000,nextAt:now+2_000,run:syncCycle},
     {name:"traffic_poll",intervalMs:()=>performance.trafficPollSeconds*1000,nextAt:now+4_000,run:pollAllRouterTraffic},
+    {name:"ppp_accounting",intervalMs:()=>performance.trafficPollSeconds*1000,nextAt:now+5_000,run:pollPppUsageAndPolicy},
     {name:"expiration_enforcement",intervalMs:()=>env().EXPIRATION_INTERVAL_SECONDS*1000,nextAt:now+6_000,run:enforceExpirations},
     {name:"bandwidth_observation",intervalMs:()=>performance.bandwidthSeconds*1000,nextAt:now+8_000,run:observeAllBandwidth},
     {name:"account_fair_sharing",intervalMs:()=>30_000,nextAt:now+9_000,run:reconcileAllFairSharing},
