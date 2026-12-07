@@ -1,6 +1,7 @@
 import { pool } from "../src/lib/db";
 import { env } from "../src/lib/env";
 import { hashPassword } from "../src/lib/security";
+import { runDatabaseStartup } from "./database-startup";
 
 async function initAdmin() {
   const config = env();
@@ -21,9 +22,8 @@ async function initAdmin() {
   process.stdout.write(`Administrator '${config.ADMIN_USERNAME}' created.\n`);
 }
 
-initAdmin()
-  .then(() => pool.end())
+runDatabaseStartup(initAdmin)
   .catch((error) => {
     process.stderr.write(`Administrator initialization failed: ${error instanceof Error ? error.message : "unknown error"}\n`);
     process.exitCode = 1;
-  });
+  }).finally(() => pool.end());

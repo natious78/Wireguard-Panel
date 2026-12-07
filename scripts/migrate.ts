@@ -1,6 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { pool } from "../src/lib/db";
+import { runDatabaseStartup } from "./database-startup";
 
 async function migrate() {
   const client = await pool.connect();
@@ -23,7 +24,7 @@ async function migrate() {
         await client.query("COMMIT");
         process.stdout.write(`Applied migration ${file}\n`);
       } catch (error) {
-        await client.query("ROLLBACK");
+        await client.query("ROLLBACK").catch(() => undefined);
         throw error;
       }
     }
@@ -33,9 +34,8 @@ async function migrate() {
   }
 }
 
-migrate()
-  .then(() => pool.end())
+runDatabaseStartup(migrate)
   .catch((error) => {
     process.stderr.write(`Migration failed: ${error instanceof Error ? error.message : "unknown error"}\n`);
     process.exitCode = 1;
-  });
+  }).finally(() => pool.end());

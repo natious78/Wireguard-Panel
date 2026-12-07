@@ -1,13 +1,13 @@
 import { Pool, type PoolClient, type QueryResultRow } from "pg";
 import { env } from "./env";
+import { logFault } from "./logger";
 
 declare global {
   var __wgPool: Pool | undefined;
 }
 
-export const pool =
-  global.__wgPool ??
-  new Pool({
+function createPool() {
+  const instance = new Pool({
     ...(env().DATABASE_URL
       ? { connectionString: env().DATABASE_URL }
       : {
@@ -22,6 +22,16 @@ export const pool =
     connectionTimeoutMillis: 5_000,
     application_name: "wireguard-control",
   });
+  // An idle client's error is re-emitted by pg-pool with the entire client as
+  // its second argument. Log neither argument, which can include credentials.
+  const connectionLost = () => logFault("postgres-connection", "disconnected", "PostgreSQL connection interrupted");
+  instance.on("error", connectionLost);
+  // pg-pool removes its idle error listener while a transaction owns a client.
+  instance.on("connect", client => client.on("error", connectionLost));
+  return instance;
+}
+
+export const pool = global.__wgPool ?? createPool();
 
 if (env().NODE_ENV !== "production") global.__wgPool = pool;
 
