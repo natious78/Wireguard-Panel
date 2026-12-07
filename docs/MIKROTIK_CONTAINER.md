@@ -243,10 +243,22 @@ Never expose RouterOS API ports to WAN.
 ### 8. Configure image extraction
 
 ```routeros
-/container/config/set registry-url=https://registry-1.docker.io tmpdir=disk1/wg-manager/tmp memory-high=512M
+/container/config/set registry-url=https://registry-1.docker.io tmpdir=disk1/wg-manager/tmp
 ```
 
 For GHCR, set `registry-url=https://ghcr.io`. Private registries can use `/container/config` username/password on RouterOS versions that support registry authentication.
+
+### Size the shared container memory budget
+
+The global `/container/config` memory settings apply to the combined usage of all containers. Include PostgreSQL, the panel and worker, the optional Xray companion, the TLS proxy and any unrelated containers on the same router. Above `memory-high`, reclaim and throttling can slow a statistics query even while RouterOS reports free RAM. `memory-max` is a hard limit and can cause a process to be killed. Per-container limits can also apply. [MikroTik container documentation](https://help.mikrotik.com/docs/spaces/ROS/pages/84901929/Container)
+
+```routeros
+/system/resource/print
+/container/config/print
+/container/print
+```
+
+Watch the shared `memory-current` and RouterOS `free-memory` through startup, a full sync and sustained client traffic. The per-container readings show which services contribute to the peak. For the panel and database alone, a shared high threshold of 512 MiB is an option if the busy peak stays comfortably below it. On a 4 GiB CHR also running Xray and a TLS proxy, 1 GiB is a reasonable trial when combined usage already approaches 512 MiB and routing has sufficient headroom. To try that value, run `/container/config/set memory-high=1G`, then repeat the same workload and check free RAM and Xray sample timestamps. If the peak leaves too little RAM for routing, add RAM or move a service off-router.
 
 ### 9. Create persistent mounts
 
@@ -545,10 +557,11 @@ Use `linux/arm64` only for `architecture-name=arm64`; use `linux/amd64` for x86/
 
 ```routeros
 /system/resource/print
-/container/print detail
+/container/config/print
+/container/print
 ```
 
-If `memory-current` approaches `memory-max`, do not simply remove limits. Increase hardware capacity, lengthen polling intervals, reduce history retention, or move the application off-router. Remote image pulls can require substantial temporary RAM.
+If polling stalls while all containers remain running, compare shared usage with `memory-high` under load. For repeated exits, also compare shared and per-container usage with their `memory-max` values and inspect the exit logs. Remote image pulls can require substantial temporary RAM.
 
 ### Storage full or database growth
 
