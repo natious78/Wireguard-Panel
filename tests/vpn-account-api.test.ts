@@ -1,0 +1,129 @@
+import { randomUUID } from "node:crypto";
+import { NextRequest } from "next/server";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { POST as accountRequest } from "@/app/api/vpn-access/route";
+import { POST as agentRequest } from "@/app/api/vpn-agent/route";
+import { query } from "@/lib/db";
+import { encryptSecret } from "@/lib/security";
+import { createPool, deletePool } from "@/server/pool-service";
+import { deletePeer, getPeerConfig } from "@/server/peer-service";
+import { generateWireGuardKeys } from "@/server/wireguard";
+import { MockRouterOsClient } from "@/server/routeros/mock-client";
+import { getFairSharing, reconcileFairSharing } from "@/server/fair-sharing";
+
+const session = vi.hoisted(() => ({id:"",username:"account-qa",role:"super_admin"}));
+vi.mock("@/lib/auth", async importOriginal => ({
+  ...await importOriginal<typeof import("@/lib/auth")>(),
+  requireUser:async()=>({user:session,status:200})
+}));
+vi.mock("next/headers",()=>({headers:async()=>new Headers()}));
+vi.mock("@/lib/csrf", () => ({validateCsrf:async()=>true}));
+
+describe.skipIf(process.env.VPN_INTEGRATION !== "true")("account provisioning API with PostgreSQL",()=>{
+  let routerId="",interfaceId="",poolId="";
+  const accountId=randomUUID();
+  const submit=(body:Record<string,unknown>)=> accountRequest(new NextRequest("http://localhost/api/vpn-access",{
+    method:"POST",body:JSON.stringify(body),headers:{"content-type":"application/json"}
+  }));
+  beforeAll(async()=>{
+    session.id=(await query("INSERT INTO users(username,password_hash,role) VALUES($1,'test','super_admin') RETURNING id",["account-"+accountId])).rows[0].id;
+    routerId=(await query(`INSERT INTO routers(name,management_ip,api_port,username_encrypted,password_encrypted,wireguard_port)
+      VALUES($1,'192.0.2.61',8728,$2,$3,51820) RETURNING id`,["Account "+accountId,encryptSecret("demo"),encryptSecret("demo")])).rows[0].id;
+    interfaceId=(await query(`INSERT INTO wireguard_interfaces(router_id,remote_id,name,listen_port,public_key,running,addresses)
+      VALUES($1,'*A','wg-account',51820,$2,true,ARRAY['10.63.0.1/29']) RETURNING id`,[routerId,generateWireGuardKeys().publicKey])).rows[0].id;
+    poolId=await createPool({name:"Account QA",routerId,interfaceId,networkCidr:"10.63.0.0/29",gatewayIp:"10.63.0.1",
+      startIp:"10.63.0.2",endIp:"10.63.0.6",dns:"1.1.1.1",clientAllowedIps:"0.0.0.0/0",mtu:1420,persistentKeepalive:25,enabled:true});
+  });
+  afterAll(async()=>{
+    if((await query("SELECT 1 FROM peers WHERE id=$1",[accountId])).rowCount) await deletePeer(accountId);
+    if(poolId) await deletePool(poolId);
+    if(routerId) {
+      await query("DELETE FROM vpn_grants WHERE router_id=$1",[routerId]);
+      await query("DELETE FROM routers WHERE id=$1",[routerId]);
+    }
+    if(session.id) await query("DELETE FROM users WHERE id=$1",[session.id]);
+  });
+  it("adds five services to a VLESS-only account and reveals its original working configuration",async()=>{
+    const base={action:"create",routerId,requestId:accountId,name:"Account API"};
+    expect((await submit({...base,protocols:["vless"]})).status).toBe(200);
+    const initial=(await query("SELECT id,secret_encrypted FROM vpn_grants WHERE request_id=$1",[accountId])).rows[0];
+    expect((await submit({...base,existingAccount:true,protocols:["vmess"],wireguard:{}})).status).toBe(422);
+    expect((await query("SELECT * FROM vpn_grants WHERE request_id=$1",[accountId])).rowCount).toBe(1);
+    const all={...base,existingAccount:true,protocols:["l2tp","ovpn","sstp","vmess"],
+      wireguard:{interfaceId,poolId,assignmentMode:"automatic"}};
+    for(let i=0;i<2;i++){
+      const response=await submit(all);
+      expect(await response.json()).toMatchObject({data:{accountId,peerId:accountId,pendingPpp:[]}});
+    }
+    const rows=(await query("SELECT * FROM vpn_accounts WHERE id=$1",[accountId])).rows;
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({peer_id:accountId,protocols:["l2tp","ovpn","sstp","vless","vmess"]});
+    expect((await getPeerConfig(accountId)).config).toContain("10.63.0.2/32");
+    const pair=await (await submit({action:"pair",routerId,host:"vpn.example.test"})).json();
+    const report=(applied:string[])=>agentRequest(new Request("http://localhost/api/vpn-agent",{
+      method:"POST",headers:{authorization:"Bearer "+pair.data.token},body:JSON.stringify({applied,egressIps:[]})
+    }));
+    const desired=await (await report([])).json() as {id:string;accountId:string}[];
+    expect(desired).toHaveLength(2);
+    expect(desired.every(g=>g.accountId===accountId)).toBe(true);
+    await report(desired.map(g=>g.id));
+    const reveal=await (await submit({action:"reveal",id:initial.id})).json();
+    expect(reveal.data.credential).toMatch(/^vless:\/\//);
+    expect(reveal.data.qr).toMatch(/^data:image\/png;base64,/);
+    expect((await query("SELECT secret_encrypted FROM vpn_grants WHERE id=$1",[initial.id])).rows[0].secret_encrypted).toBe(initial.secret_encrypted);
+  });
+  it("activates a shared proxy address only after the companion confirms both protocols use it",async()=>{
+    const requestId=randomUUID();
+    await submit({action:"create",routerId,requestId,name:"Fair proxy account",protocols:["vless","vmess"]});
+    await submit({action:"create",routerId,requestId:randomUUID(),name:"Second fair account",protocols:["vless","vmess"]});
+    const pair=await (await submit({action:"pair",routerId,host:"vpn.example.test"})).json();
+    const report=async(body:unknown)=>(await agentRequest(new Request("http://localhost/api/vpn-agent",{
+      method:"POST",headers:{authorization:"Bearer "+pair.data.token},body:JSON.stringify(body)
+    }))).json() as Promise<{id:string;accountId:string;egressIp:string|null}[]>;
+    const getState=async()=> (await query("SELECT DISTINCT state,last_error FROM vpn_grants WHERE request_id=$1",[requestId])).rows;
+    const applied=(await report([])).map(g=>g.id);
+    await report(applied);
+    await query("INSERT INTO router_fair_sharing(router_id,enabled) VALUES($1,true)",[routerId]);
+    try {
+      expect(await report(applied)).toEqual([]);
+      expect(await getState()).toMatchObject([{state:"pending",last_error:expect.stringMatching(/egress address/)}]);
+      const egressIps=["192.0.2.15","192.0.2.16","192.0.2.17"];
+      expect(await report({applied,egressIps:egressIps.slice(0,1)})).toEqual([]);
+      await reconcileFairSharing(routerId);
+      expect((await getFairSharing(routerId)).lastError).toBeNull();
+      const partial=await report({applied,egressIps:egressIps.slice(0,1)});
+      expect(partial).toHaveLength(2);
+      expect(new Set(partial.map(g=>g.accountId)).size).toBe(1);
+      await report({applied,egressIps});
+      await reconcileFairSharing(routerId);
+      expect((await getFairSharing(routerId)).lastError).toBeNull();
+      const desired=await report({applied,egressIps});
+      const owned=desired.filter(g=>g.accountId===requestId);
+      expect(owned).toHaveLength(2);
+      expect(new Set(owned.map(g=>g.egressIp)).size).toBe(1);
+      expect(egressIps).toContain(owned[0].egressIp);
+      expect(await getState()).toEqual([{state:"pending",last_error:null}]);
+      await report({applied,egressIps,appliedEgress:Object.fromEntries(desired.map(g=>[g.id,g.egressIp]))});
+      expect(await getState()).toEqual([{state:"active",last_error:null}]);
+      await report({applied,egressIps,problem:"core"});
+      expect(await getState()).toMatchObject([{state:"pending",last_error:expect.stringMatching(/Xray failed to start/)}]);
+    } finally {
+      await query("UPDATE router_fair_sharing SET enabled=false WHERE router_id=$1",[routerId]);
+      await reconcileFairSharing(routerId);
+    }
+  });
+  it("rejects disabled routers and unavailable PPP inbounds before saving any requested services", async()=>{
+    const requestId=randomUUID();
+    const base={action:"create",routerId,requestId,name:"Disabled QA",protocols:["vless","l2tp"]};
+    await query("UPDATE routers SET enabled=false WHERE id=$1",[routerId]);
+    try { expect((await submit(base)).status).toBe(409); }
+    finally { await query("UPDATE routers SET enabled=true WHERE id=$1",[routerId]); }
+    const disabled=vi.spyOn(MockRouterOsClient.prototype,"pppServerSettings").mockResolvedValue([{enabled:"no"}]);
+    try {
+      const unavailable=await submit(base);
+      expect(unavailable.status).toBe(409);
+      expect((await unavailable.json()).error).toMatch(/l2tp/);
+      expect((await query("SELECT 1 FROM vpn_accounts WHERE id=$1",[requestId])).rowCount).toBe(0);
+    } finally { disabled.mockRestore(); }
+  });
+});

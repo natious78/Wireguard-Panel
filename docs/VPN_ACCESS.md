@@ -1,6 +1,10 @@
 # VPN access on RouterOS
 
-Open **Peers → Create VPN user**, choose a router and select the services for the subscriber. WireGuard uses the selected interface and address pool. L2TP, SSTP and OpenVPN use the selected RouterOS PPP profile. VLESS and VMess use the paired Xray container. You can create PPP or proxy access on a router with no WireGuard pool by clearing WireGuard.
+Open **VPN access → Create VPN user**, choose a router, and select any combination of WireGuard, L2TP, SSTP, OpenVPN, VLESS and VMess. For a VLESS-only or VMess-only account, select just that protocol. WireGuard requires an interface and address pool. PPP protocols require an enabled RouterOS server and profile. VLESS and VMess use the Xray companion.
+
+Open an existing subscriber under **VPN access → Add services** to attach another protocol to the same account. Each credential has its own provisioning state. Adding a service preserves the subscriber's existing credentials. If a mixed request fails partway, open the account to see what was saved and retry the missing service.
+
+You can save VLESS and VMess while the companion is offline or before pairing. The account shows **Waiting for proxy pairing** or **Waiting for proxy to reconnect**. After Xray acknowledges the credential, use **Show link and QR** to copy the import link or scan it from a V2Ray-compatible client.
 
 ## Prepare PPP services
 
@@ -75,8 +79,20 @@ This example uses an x86_64 CHR, shared `veth-mtwg`, storage under `wg-manager/i
 
 4. Create a test subscriber with VLESS and VMess selected. After both entries become **active**, open **Show credential** and import each link into a compatible client. Test a connection through the public hostname, then revoke one service and verify that a new connection with that link fails while the other service still works.
 
+## Share bandwidth between unlimited accounts
+
+Open the router detail page and enable **Unlimited account bandwidth → Share bandwidth between unlimited accounts**. Leave the combined ceiling unchecked for uncapped operation. The panel verifies the factory `pcq-upload-default` and `pcq-download-default` queue types, including their zero per-address rate and their source/destination IPv4 classifiers. It reconciles the queues every 30 seconds.
+
+A group of single-address subscribers shares one PCQ. If a subscriber uses several addresses or PPP interfaces, the panel groups all that subscriber's targets under one HTB child with the same priority as its siblings. A configured aggregate ceiling gives each child an equal minimum share and lets busy children borrow spare bandwidth up to the whole link rate. In uncapped mode, queueing can only distribute congestion that reaches RouterOS. On a cloud server the provider may own the bottleneck. Use measured upload and download rates for the optional aggregate ceiling if you need to bring that bottleneck onto the router. [MikroTik queue reference](https://help.mikrotik.com/docs/spaces/ROS/pages/328088/Queues) · [RouterOS HTB](https://help.mikrotik.com/docs/spaces/ROS/pages/137986076/HTB%2BHierarchical%2BToken%2BBucket)
+
+- **WireGuard** uses each enabled peer's synchronized IPv4 host addresses. A peer with an effective fixed bandwidth policy keeps its existing policy. A site-to-site routed prefix or IPv6 requires separate classification.
+- **VLESS and VMess** share one secondary IPv4 address per unlimited account. Reserve enough unused addresses in the companion's container subnet, exclude them from other pools and devices, and assign them as secondary addresses on its RouterOS veth. Preserve the existing primary address and gateway. Set `FAIR_EGRESS_IPS` in the companion environment to the reserved range (for example `192.0.2.100-192.0.2.159`) and restart the companion. All aliases must be routed and covered by the same egress NAT policy. Use the actual deployment subnet. The companion validates the aliases locally, and a credential stays pending until the router has verified its queue. A freed alias becomes reusable after the companion drains the old account and the router removes its queue target. [MikroTik container networking](https://help.mikrotik.com/docs/spaces/ROS/pages/84901929/Container)
+- **PPP** uses one persistent RouterOS server interface binding per credential. Select a PPP profile with `only-one=yes` and an empty rate limit for unlimited service. This permits simultaneous L2TP, SSTP and OpenVPN credentials on one account, with one PPP session per issued login. An existing dynamic session starts using the binding on its next connection. The panel preserves capped PPP profiles.
+
+Review **Last applied**, the verified account count, and any warnings on the router detail page. An overlapping manual queue or FastTrack rule may prevent enforcement. Disable fair sharing on that page to remove its owned queues. An in-use PPP binding is cleaned up after its session disconnects.
+
 ## Status and limits
 
-**Active** means the credential was provisioned. For PPP the panel verifies the secret on RouterOS. For the proxy the companion acknowledges the change after Xray accepts it. The agent checks in every five seconds. A new container starts with empty inbounds and reloads its users from the panel. If it loses panel contact for five minutes it stops the core.
+**Active** means the credential was provisioned. For PPP the panel verifies the secret on RouterOS. For the proxy the companion acknowledges the change after Xray accepts it. The agent checks in every five seconds. The dashboard warns when an enabled, paired router misses its first check-in, goes 90 seconds without a check-in, or reports an Xray error. The warning refreshes every 30 seconds while the dashboard is visible. A new container starts with empty inbounds and reloads its users from the panel. If it loses panel contact for five minutes it stops the core.
 
-WireGuard quotas, bandwidth settings, expiry and disable/delete actions apply to the WireGuard peer only. Revoke PPP and proxy services individually under **VPN access** when offboarding a subscriber. An already established proxy stream can outlive credential revocation. RouterOS PPP profiles control PPP addresses and rate limits.
+WireGuard quotas, expiry and peer disable/delete actions apply to the WireGuard peer. Revoke PPP and proxy services individually under **VPN access** when offboarding a subscriber. An established proxy stream can survive individual credential revocation. Releasing an account's last proxy egress address restarts Xray to close remaining streams before the address can be reused. Other proxy clients may reconnect during this drain. RouterOS PPP profiles control PPP addresses and fixed rate limits.

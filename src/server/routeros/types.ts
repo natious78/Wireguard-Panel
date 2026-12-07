@@ -60,6 +60,10 @@ export type RemoteFilterRule = Record<string, string>;
 
 export type RemoteSimpleQueue = {
   parent?: string;
+  queue?: string;
+  limitAt?: string;
+  priority?: string;
+  packetMarks?: string;
   id:string;
   name:string;
   target:string;
@@ -74,6 +78,10 @@ export type RemoteSimpleQueue = {
 };
 
 export type CreateRemoteSimpleQueue = {
+  parent?: string;
+  queue?: string;
+  limitAt?: string;
+  priority?: string;
   name:string;
   target:string;
   maxLimit:string;
@@ -106,6 +114,11 @@ export type UpdateRemoteInterface = Partial<CreateRemoteInterface>;
 export interface RouterOsClient {
   pppServerSettings(service: PppService): Promise<Record<string,string>[]>;
   pppProfiles(): Promise<string[]>;
+  pppShapingProfiles(): Promise<Record<string, string>[]>;
+  pppBindings(service: PppService): Promise<Record<string, string>[]>;
+  createPppBinding(service: PppService, input: { name: string; user: string; comment: string }): Promise<void>;
+  deletePppBinding(service: PppService, id: string): Promise<void>;
+  getQueueTypes(): Promise<Record<string, string>[]>;
   listPppSecrets(): Promise<Record<string,string>[]>;
   createPppSecret(input: PppSecret): Promise<void>;
   listPppSessions(): Promise<Record<string,string>[]>;

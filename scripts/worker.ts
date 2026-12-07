@@ -7,6 +7,7 @@ import { syncRouter } from "../src/server/sync";
 import { pollAllRouterTraffic } from "../src/server/traffic-accounting";
 import { updateWorkerHealth } from "../src/server/operations";
 import { observeAllBandwidth } from "../src/server/bandwidth-service";
+import { reconcileAllFairSharing } from "../src/server/fair-sharing";
 import { reconcilePendingOperations } from "../src/server/operation-reconciler";
 import { pollAllRouterHealth } from "../src/server/router-health";
 import { aggregateAndRetainTraffic } from "../src/server/traffic-retention";
@@ -84,6 +85,7 @@ async function main() {
     {name:"traffic_poll",intervalMs:()=>performance.trafficPollSeconds*1000,nextAt:now+4_000,run:pollAllRouterTraffic},
     {name:"expiration_enforcement",intervalMs:()=>env().EXPIRATION_INTERVAL_SECONDS*1000,nextAt:now+6_000,run:enforceExpirations},
     {name:"bandwidth_observation",intervalMs:()=>performance.bandwidthSeconds*1000,nextAt:now+8_000,run:observeAllBandwidth},
+    {name:"account_fair_sharing",intervalMs:()=>30_000,nextAt:now+9_000,run:reconcileAllFairSharing},
     {name:"operation_reconciliation",intervalMs:()=>performance.operationReconciliationSeconds*1000,nextAt:now+10_000,run:reconcilePendingOperations},
     {name:"traffic_retention",intervalMs:()=>performance.trafficAggregationSeconds*1000,nextAt:now+12_000,run:aggregateAndRetainTraffic},
     {name:"maintenance",intervalMs:()=>performance.maintenanceSeconds*1000,nextAt:now+14_000,run:()=>maintenanceCycle(performance)},

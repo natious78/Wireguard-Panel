@@ -42,6 +42,17 @@ export class NativeRouterOsClient implements RouterOsClient {
 
   pppServerSettings(service: PppService) {return this.command("/interface/"+service+"-server/server/print",{".proplist":"enabled,disabled"});}
   async pppProfiles(){return (await this.command("/ppp/profile/print",{".proplist":"name"})).map(r=>r.name);}
+  pppShapingProfiles() { return this.command("/ppp/profile/print", {".proplist":"name,only-one,rate-limit"}); }
+  pppBindings(service: PppService) {
+    return this.command("/interface/" + service + "-server/print", {".proplist":".id,name,user,comment,dynamic,running,disabled"});
+  }
+  async createPppBinding(service: PppService, input: {name:string;user:string;comment:string}) {
+    await this.command("/interface/" + service + "-server/add", input);
+  }
+  async deletePppBinding(service: PppService, id: string) {
+    await this.command("/interface/" + service + "-server/remove", {".id":id});
+  }
+  getQueueTypes() { return this.command("/queue/type/print", {".proplist":"name,kind,pcq-rate,pcq-classifier,pcq-src-address-mask,pcq-dst-address-mask,pcq-src-address6-mask,pcq-dst-address6-mask"}); }
   listPppSecrets() { return this.command("/ppp/secret/print", {".proplist": ".id,name,service,profile,comment,disabled"}); }
   async createPppSecret(input: PppSecret) { await this.command("/ppp/secret/add", input); }
   listPppSessions() { return this.command("/ppp/active/print", {".proplist": ".id,name,service"}); }
@@ -243,5 +254,5 @@ function toNativePeer(peer: CreateRemotePeer | UpdateRemotePeer) {
 function toNativeInterface(input: CreateRemoteInterface | UpdateRemoteInterface) {
   return { name: input.name, "listen-port": input.listenPort, mtu: input.mtu, disabled: input.disabled };
 }
-function toNativeSimpleQueue(input:CreateRemoteSimpleQueue|UpdateRemoteSimpleQueue){return{name:input.name,target:input.target,"max-limit":input.maxLimit,comment:input.comment,disabled:input.disabled,"burst-limit":input.burstLimit,"burst-threshold":input.burstThreshold,"burst-time":input.burstTime}}
-function normalizeSimpleQueue(row:Record<string,string>):RemoteSimpleQueue{return{parent:row.parent,id:row[".id"]??"",name:row.name??"",target:row.target??row["target-addresses"]??"",maxLimit:row["max-limit"]??"0/0",burstLimit:row["burst-limit"]??"0/0",burstThreshold:row["burst-threshold"]??"0/0",burstTime:row["burst-time"]??"0s/0s",disabled:rosBoolean(row.disabled),comment:row.comment??"",dynamic:rosBoolean(row.dynamic),invalid:rosBoolean(row.invalid)}}
+function toNativeSimpleQueue(input:CreateRemoteSimpleQueue|UpdateRemoteSimpleQueue){return{name:input.name,target:input.target,parent:input.parent,queue:input.queue,"limit-at":input.limitAt,priority:input.priority,"max-limit":input.maxLimit,comment:input.comment,disabled:input.disabled,"burst-limit":input.burstLimit,"burst-threshold":input.burstThreshold,"burst-time":input.burstTime}}
+function normalizeSimpleQueue(row:Record<string,string>):RemoteSimpleQueue{return{parent:row.parent,queue:row.queue,limitAt:row["limit-at"],priority:row.priority,packetMarks:row["packet-marks"],id:row[".id"]??"",name:row.name??"",target:row.target??row["target-addresses"]??"",maxLimit:row["max-limit"]??"0/0",burstLimit:row["burst-limit"]??"0/0",burstThreshold:row["burst-threshold"]??"0/0",burstTime:row["burst-time"]??"0s/0s",disabled:rosBoolean(row.disabled),comment:row.comment??"",dynamic:rosBoolean(row.dynamic),invalid:rosBoolean(row.invalid)}}

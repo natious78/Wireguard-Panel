@@ -7,7 +7,8 @@ import { api } from "@/lib/client-api";
 
 import { extraProtocols, isPpp, protocolLabels, type AccessProtocol } from "@/lib/vpn-protocols";
 
-type Capabilities = {services: AccessProtocol[]; profiles: string[]; pppReachable: boolean};
+type Capabilities = {services: AccessProtocol[]; profiles: string[]; pppReachable: boolean; proxyStatus:"online"|"offline"|"unpaired"; proxyProblem:string|null};
+export type ExistingAccount = {id:string; name:string; router_id:string; peer_id:string|null; protocols:AccessProtocol[]};
 type RouterOption = { id: string; name: string; defaultInterfaceId:string|null;defaultPoolId:string|null;defaultDns:string|null;defaultAllowedIps:string|null;defaultEndpoint:string|null;defaultMtu:number|null;defaultKeepalive:number|null;defaultQuotaBytes:string|null;defaultQuotaPeriod:string|null;defaultBandwidthMode:"global"|"unlimited"|"custom";defaultDownloadBps:string|null;defaultUploadBps:string|null;defaultExpirationDays:number|null };
 type InterfaceOption = { id: string; name: string; routerId: string; routerName: string; addresses: string[] };
 type PoolOption = {
@@ -19,11 +20,12 @@ type BandwidthProfileOption={id:string;name:string;downloadBps:string|null;uploa
 type ProfileOption={id:string;name:string;description:string|null;poolId:string|null;dns:string|null;clientAllowedIps:string|null;mtu:number|null;keepalive:number|null;quotaBytes:string|null;quotaPeriod:string|null;bandwidthProfileId:string|null;expirationDays:number|null};
 type GlobalBandwidth={mode:"unlimited"|"custom";downloadBps:string|null;uploadBps:string|null};
 
-export function PeerCreateDialog({ routers, interfaces, pools, profiles, bandwidthProfiles, globalBandwidth }: { routers: RouterOption[]; interfaces: InterfaceOption[]; pools: PoolOption[];profiles:ProfileOption[];bandwidthProfiles:BandwidthProfileOption[];globalBandwidth:GlobalBandwidth }) {
+export function PeerCreateDialog({ routers, interfaces, pools, profiles, bandwidthProfiles, globalBandwidth, account }: { routers: RouterOption[]; interfaces: InterfaceOption[]; pools: PoolOption[];profiles:ProfileOption[];bandwidthProfiles:BandwidthProfileOption[];globalBandwidth:GlobalBandwidth;account?:ExistingAccount }) {
   const router = useRouter();
-  const [routerId, setRouterId] = useState(routers[0]?.id || "");
-  const requestId = useRef("");
-  const [wireguard,setWireguard]=useState(true);
+  const initialRouter = routers.find(r=>r.id===account?.router_id) ?? routers[0];
+  const [routerId, setRouterId] = useState(initialRouter?.id || "");
+  const requestId = useRef(account?.id || "");
+  const [wireguard,setWireguard]=useState(!account && pools.some(p=>p.enabled && p.routerId===initialRouter?.id));
   const [extra,setExtra]=useState<AccessProtocol[]>([]);
   const [caps,setCaps]=useState<Capabilities | null>(null);
   const [capError,setCapError]=useState("");
@@ -35,19 +37,19 @@ export function PeerCreateDialog({ routers, interfaces, pools, profiles, bandwid
     return ()=>{active=false;};
   },[routerId]);
   const interfaceOptions = useMemo(() => interfaces.filter((item) => item.routerId === routerId), [interfaces, routerId]);
-  const [interfaceId, setInterfaceId] = useState(interfaces.find(item=>item.id===routers[0]?.defaultInterfaceId)?.id||interfaceOptions[0]?.id || "");
+  const [interfaceId, setInterfaceId] = useState(interfaces.find(item=>item.id===initialRouter?.defaultInterfaceId)?.id||interfaceOptions[0]?.id || "");
   const poolOptions = useMemo(() => pools.filter((item) => item.interfaceId === interfaceId && item.enabled), [pools, interfaceId]);
-  const [poolId, setPoolId] = useState(pools.find(item=>item.id===routers[0]?.defaultPoolId&&item.enabled)?.id||poolOptions[0]?.id || "");
+  const [poolId, setPoolId] = useState(pools.find(item=>item.id===initialRouter?.defaultPoolId&&item.enabled)?.id||poolOptions[0]?.id || "");
   const pool = poolOptions.find((item) => item.id === poolId) || poolOptions[0];
   const [assignmentMode, setAssignmentMode] = useState<"automatic" | "manual">("automatic");
-  const [quotaEnabled, setQuotaEnabled] = useState(Boolean(routers[0]?.defaultQuotaBytes));
+  const [quotaEnabled, setQuotaEnabled] = useState(Boolean(initialRouter?.defaultQuotaBytes));
   const [profileId,setProfileId]=useState("");
   const [bandwidthMode,setBandwidthMode]=useState<"default"|"unlimited"|"custom">("default");
   const [downloadMbps,setDownloadMbps]=useState("20");const[uploadMbps,setUploadMbps]=useState("10");
-  const [expirationMode, setExpirationMode] = useState<"never" | "date">(routers[0]?.defaultExpirationDays?"date":"never");
+  const [expirationMode, setExpirationMode] = useState<"never" | "date">(initialRouter?.defaultExpirationDays?"date":"never");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
-  const close = () => router.push("/peers");
+  const close = () => router.push(account ? "/vpn-access" : "/peers");
   const selectedRouter=routers.find(item=>item.id===routerId);const selectedProfile=profiles.find(item=>item.id===profileId);
   const selectedBandwidthProfile=bandwidthProfiles.find(item=>item.id===selectedProfile?.bandwidthProfileId);
   const effectiveBandwidth=bandwidthMode==="unlimited"?{label:"Unlimited",source:"Peer override"}:bandwidthMode==="custom"?{label:`${downloadMbps||"—"} Mbps ↓ / ${uploadMbps||"—"} Mbps ↑`,source:"Peer override"}:selectedBandwidthProfile?{label:bandwidthLabel(selectedBandwidthProfile.downloadBps,selectedBandwidthProfile.uploadBps),source:`${selectedProfile?.name} profile`}:selectedRouter?.defaultBandwidthMode==="custom"?{label:bandwidthLabel(selectedRouter.defaultDownloadBps,selectedRouter.defaultUploadBps),source:`${selectedRouter.name} router default`}:selectedRouter?.defaultBandwidthMode==="unlimited"?{label:"Unlimited",source:`${selectedRouter.name} router default`}:{label:bandwidthLabel(globalBandwidth.downloadBps,globalBandwidth.uploadBps),source:"Global default"};
@@ -61,25 +63,22 @@ export function PeerCreateDialog({ routers, interfaces, pools, profiles, bandwid
     if(!profileId){setQuotaEnabled(Boolean(defaults?.defaultQuotaBytes));setExpirationMode(defaults?.defaultExpirationDays?"date":"never")}
   };
 
-  const chooseProfile=(nextProfileId:string)=>{setProfileId(nextProfileId);const profile=profiles.find(item=>item.id===nextProfileId);if(profile?.poolId){const nextPool=pools.find(item=>item.id===profile.poolId&&item.enabled);if(nextPool){setRouterId(nextPool.routerId);setInterfaceId(nextPool.interfaceId);setPoolId(nextPool.id)}}setQuotaEnabled(Boolean(profile?.quotaBytes));setBandwidthMode("default");setExpirationMode(profile?.expirationDays?"date":"never")};
+  const chooseProfile=(nextProfileId:string)=>{setProfileId(nextProfileId);const profile=profiles.find(item=>item.id===nextProfileId);if(profile?.poolId){const nextPool=pools.find(item=>item.id===profile.poolId&&item.enabled&&(!account||item.routerId===account.router_id));if(nextPool){setRouterId(nextPool.routerId);setInterfaceId(nextPool.interfaceId);setPoolId(nextPool.id)}}setQuotaEnabled(Boolean(profile?.quotaBytes));setBandwidthMode("default");setExpirationMode(profile?.expirationDays?"date":"never")};
 
   return <div className="dialog-backdrop" onMouseDown={(event) => { if (event.currentTarget === event.target) close(); }}>
     <section className="dialog dialog-wide" role="dialog" aria-modal="true" aria-labelledby="new-peer-title">
-      <header className="dialog-header"><div><h2 id="new-peer-title">Create VPN user</h2><p>Choose the services this subscriber can use.</p></div><button className="button button-ghost icon-button" type="button" onClick={close} aria-label="Close peer form"><X /></button></header>
+      <header className="dialog-header"><div><h2 id="new-peer-title">{account ? "Add services" : "Create VPN user"}</h2><p>Choose the services this subscriber can use.</p></div><button className="button button-ghost icon-button" type="button" onClick={close} aria-label="Close peer form"><X /></button></header>
       <form onSubmit={async (event) => {
         event.preventDefault(); setLoading(true); setError("");
         const form = new FormData(event.currentTarget);
         try {
           requestId.current ||= crypto.randomUUID ? crypto.randomUUID() : localRequestId();
-          if (extra.length) {
-            await api("/api/vpn-access",{method:"POST",body:JSON.stringify({action:"create",requestId:requestId.current,routerId,
-              name:form.get("name"),protocols:extra,profile:form.get("pppProfile") || "default-encryption"})});
-          }
-          if (!wireguard) { router.push("/vpn-access");router.refresh();return; }
-          const result = await api<{ id: string }>("/api/peers", { method: "POST", body: JSON.stringify({
-            requestId:requestId.current,routerId, interfaceId, poolId: pool?.id, assignmentMode,
+          const result = await api<{peerId?:string}>("/api/vpn-access",{method:"POST",body:JSON.stringify({
+            action:"create",requestId:requestId.current,existingAccount:!!account,routerId,name:account?.name ?? form.get("name"),
+            protocols:extra,profile:form.get("pppProfile") || "default-encryption",wireguard:wireguard ? {
+            interfaceId, poolId: pool?.id, assignmentMode,
             requestedIp: assignmentMode === "manual" ? form.get("requestedIp") : undefined,
-            name: form.get("name"), description: form.get("description"), clientAllowedIps: form.get("clientAllowedIps"),
+            description: form.get("description"), clientAllowedIps: form.get("clientAllowedIps"),
             dnsServer: form.get("dnsServer"), persistentKeepalive: Number(form.get("persistentKeepalive")), mtu: Number(form.get("mtu")),
             endpointOverride: form.get("endpointOverride") || null,
             endpointPortOverride: form.get("endpointPortOverride") ? Number(form.get("endpointPortOverride")) : null,
@@ -88,23 +87,32 @@ export function PeerCreateDialog({ routers, interfaces, pools, profiles, bandwid
             quotaValue: quotaEnabled ? Number(form.get("quotaValue")) : null, quotaUnit: form.get("quotaUnit") || "GB", quotaPeriod: form.get("quotaPeriod") || "monthly",
             profileId:profileId||null,bandwidthMode,downloadLimitMbps:bandwidthMode==="custom"?Number(downloadMbps):null,uploadLimitMbps:bandwidthMode==="custom"?Number(uploadMbps):null,
             burstDownloadMbps:form.get("burstDownloadMbps")?Number(form.get("burstDownloadMbps")):null,burstUploadMbps:form.get("burstUploadMbps")?Number(form.get("burstUploadMbps")):null,burstTimeSeconds:form.get("burstTimeSeconds")?Number(form.get("burstTimeSeconds")):null,
-          }) });
-          router.push(extra.length ? "/vpn-access" : `/peers/${result.id}`); router.refresh();
+          } : null})});
+          router.push(result.peerId && !account && !extra.length ? `/peers/${result.peerId}` : "/vpn-access"); router.refresh();
         } catch (caught) { setError((caught instanceof Error ? caught.message : "Create failed") + (extra.length ? " Review VPN access for any saved services before retrying." : "")); }
         finally { setLoading(false); }
       }}>
         <div className="dialog-body form">
           <fieldset className="form-section"><legend>User</legend><div className="form-grid">
-            <div className="form-group"><label className="label" htmlFor="peer-router">Router</label><select id="peer-router" className="field" value={routerId} onChange={(event) => { setRouterId(event.target.value); chooseInterface(event.target.value); }}>{routers.map((item) => <option value={item.id} key={item.id}>{item.name}</option>)}</select></div>
-            <Field name="name" label="Name" placeholder="Example User" />
+            <div className="form-group"><label className="label" htmlFor="peer-router">Router</label><select id="peer-router" className="field" value={routerId} disabled={!!account} onChange={(event) => { setRouterId(event.target.value); chooseInterface(event.target.value); }}>{routers.map((item) => <option value={item.id} key={item.id}>{item.name}</option>)}</select></div>
+            {account ? <label className="form-group">Account<input className="field" readOnly value={account.name}/></label> : <Field name="name" label="Name" placeholder="Example User" />}
             <fieldset className="span-2 choice-group"><legend>Available services</legend>
-              <label><input type="checkbox" checked={wireguard} onChange={e=>setWireguard(e.target.checked)}/>WireGuard</label>
-              {extraProtocols.map(p=><label key={p}><input type="checkbox" disabled={!caps?.services.includes(p)} checked={extra.includes(p)}
+              <label><input type="checkbox" disabled={!!account?.peer_id} checked={wireguard || !!account?.peer_id} onChange={e=>setWireguard(e.target.checked)}/>WireGuard</label>
+              {extraProtocols.map(p=><label key={p}><input type="checkbox" disabled={account?.protocols.includes(p) || (isPpp(p) && !caps?.services.includes(p))} checked={extra.includes(p) || !!account?.protocols.includes(p)}
                 onChange={e=>setExtra(e.target.checked ? [...extra,p] : extra.filter(item=>item!==p))}/>{protocolLabels[p]}</label>)}
             </fieldset>
+            <div className="actions span-2">
+              <button type="button" className="button button-small" disabled={!caps} onClick={()=>{
+                setExtra(extraProtocols.filter(p=>caps?.services.includes(p) && !account?.protocols.includes(p)));
+                setWireguard(!account?.peer_id && !!pool);
+              }}>Select all available</button>
+              <button type="button" className="button button-small" onClick={()=>{setExtra([]);setWireguard(false);}}>Clear selection</button>
+            </div>
             <p className="hint span-2" role="status">{capError || (!caps ? "Checking router services…" :
-              !caps.pppReachable ? "PPP discovery failed. Check the router API permissions." :
-              "PPP options follow the enabled RouterOS servers. Pair a proxy under VPN access for VLESS and VMess.")}</p>
+              !caps.pppReachable ? "PPP discovery failed. Check the router API permissions." : "")}
+              {caps?.proxyStatus === "unpaired" && " VLESS and VMess will wait for proxy pairing under VPN access."}
+              {caps?.proxyStatus === "offline" && " VLESS and VMess will activate when the proxy container reconnects."}
+              {caps?.proxyStatus === "online" && caps.proxyProblem && " "+caps.proxyProblem}</p>
             {extra.some(isPpp) && <label className="form-group"><span className="label">RouterOS PPP profile</span>
               <select name="pppProfile" className="field" defaultValue={caps?.profiles.includes("default-encryption")?"default-encryption":caps?.profiles[0]} required>
                 {caps?.profiles.map(p=><option key={p}>{p}</option>)}</select></label>}
@@ -150,7 +158,7 @@ export function PeerCreateDialog({ routers, interfaces, pools, profiles, bandwid
           </>}
           {error && <div className="form-message form-message-error" role="alert">{error}</div>}
         </div>
-        <footer className="dialog-footer"><button type="button" className="button" onClick={close}>Cancel</button><button className="button button-primary" disabled={loading || !routerId || (wireguard ? !pool : !extra.length)}>{loading ? <LoaderCircle className="spin" /> : <Save />}{loading ? "Creating and verifying…" : "Create user"}</button></footer>
+        <footer className="dialog-footer"><button type="button" className="button" onClick={close}>Cancel</button><button className="button button-primary" disabled={loading || !routerId || (wireguard ? !pool : !extra.length)}>{loading ? <LoaderCircle className="spin" /> : <Save />}{loading ? "Saving services…" : account ? "Add services" : "Create user"}</button></footer>
       </form>
     </section>
   </div>;

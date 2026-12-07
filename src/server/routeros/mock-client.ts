@@ -1,4 +1,4 @@
-import type { PppSecret } from "@/lib/vpn-protocols";
+import type { PppSecret, PppService } from "@/lib/vpn-protocols";
 import { randomUUID } from "node:crypto";
 import { generateWireGuardKeys } from "../wireguard";
 import type { CreateRemoteInterface,CreateRemotePeer,CreateRemoteSimpleQueue,RemoteAddress,RemoteFilterRule,RemoteMangleRule,RemoteNatRule,RemoteQueueTree,RemoteRoute,RemoteSimpleQueue,RemoteWireGuardInterface,RemoteWireGuardPeer,RouterClock,RouterFacts,RouterOsClient,UpdateRemoteInterface,UpdateRemotePeer,UpdateRemoteSimpleQueue } from "./types";
@@ -9,9 +9,15 @@ const peers:RemoteWireGuardPeer[]=[];
 const simpleQueues:RemoteSimpleQueue[]=[];
 export function setMockPeerTraffic(id:string,rxBytes:bigint,txBytes:bigint,lastHandshakeAt:Date|null=new Date()){const peer=peers.find(item=>item.id===id);if(!peer)throw new Error("no such item");peer.rxBytes=rxBytes;peer.txBytes=txBytes;peer.lastHandshakeAt=lastHandshakeAt;peer.lastHandshakeRaw=lastHandshakeAt?"1s":null;peer.lastHandshakeParseValid=true}
 const pppSecrets: Record<string,string>[] = [];
+const bindings: Record<string,string>[] = [];
 export class MockRouterOsClient implements RouterOsClient{
  async pppServerSettings(){return [{enabled:"yes"}];}
  async pppProfiles(){return ["default-encryption"];}
+ async pppShapingProfiles(){return [{name:"default-encryption","only-one":"yes","rate-limit":""}];}
+ async pppBindings(service:PppService){return bindings.filter(item=>item.service===service).map(item=>({...item}));}
+ async createPppBinding(service:PppService,input:{name:string;user:string;comment:string}){bindings.push({".id":"*"+randomUUID().slice(0,8),service,...input});}
+ async deletePppBinding(service:PppService,id:string){const index=bindings.findIndex(item=>item.service===service&&item[".id"]===id);if(index>=0)bindings.splice(index,1);}
+ async getQueueTypes(){return ["upload","download"].map(dir=>({name:"pcq-"+dir+"-default",kind:"pcq","pcq-rate":"0","pcq-classifier":dir==="upload"?"src-address":"dst-address","pcq-src-address-mask":"32","pcq-dst-address-mask":"32"}));}
  listPppSecrets() {return Promise.resolve(structuredClone(pppSecrets));}
  async createPppSecret({name,comment,service,profile}: PppSecret) {if(pppSecrets.some(row=>row.name===name)) throw Error("Already exists"); pppSecrets.push({".id":randomUUID(),name,comment,service,profile});}
  async listPppSessions():Promise<Record<string,string>[]>{return [];}
@@ -26,8 +32,8 @@ export class MockRouterOsClient implements RouterOsClient{
  async deletePeer(id:string){const index=peers.findIndex(p=>p.id===id);if(index<0)throw new Error("no such item");peers.splice(index,1)}
  async createInterface(input:CreateRemoteInterface){const id=`*${randomUUID().slice(0,6)}`;interfaces.push({id,name:input.name,listenPort:input.listenPort,mtu:input.mtu,publicKey:generateWireGuardKeys().publicKey,running:!input.disabled,disabled:Boolean(input.disabled)});return id}
  async updateInterface(id:string,input:UpdateRemoteInterface){const item=interfaces.find(i=>i.id===id);if(!item)throw new Error("no such item");Object.assign(item,{name:input.name??item.name,listenPort:input.listenPort??item.listenPort,mtu:input.mtu??item.mtu,disabled:input.disabled??item.disabled,running:input.disabled===undefined?item.running:!input.disabled})}
- async createSimpleQueue(input:CreateRemoteSimpleQueue){const id=`*${randomUUID().slice(0,6)}`;simpleQueues.push({id,name:input.name,target:input.target,maxLimit:input.maxLimit,burstLimit:input.burstLimit??"0/0",burstThreshold:input.burstThreshold??"0/0",burstTime:input.burstTime??"0s/0s",disabled:Boolean(input.disabled),comment:input.comment,dynamic:false,invalid:false});return id}
- async updateSimpleQueue(id:string,input:UpdateRemoteSimpleQueue){const item=simpleQueues.find(queue=>queue.id===id);if(!item)throw new Error("no such item");Object.assign(item,{name:input.name??item.name,target:input.target??item.target,maxLimit:input.maxLimit??item.maxLimit,burstLimit:input.burstLimit??item.burstLimit,burstThreshold:input.burstThreshold??item.burstThreshold,burstTime:input.burstTime??item.burstTime,disabled:input.disabled??item.disabled,comment:input.comment??item.comment})}
+ async createSimpleQueue(input:CreateRemoteSimpleQueue){const id=`*${randomUUID().slice(0,6)}`;simpleQueues.push({id,parent:input.parent,queue:input.queue,limitAt:input.limitAt,priority:input.priority,name:input.name,target:input.target,maxLimit:input.maxLimit,burstLimit:input.burstLimit??"0/0",burstThreshold:input.burstThreshold??"0/0",burstTime:input.burstTime??"0s/0s",disabled:Boolean(input.disabled),comment:input.comment,dynamic:false,invalid:false});return id}
+ async updateSimpleQueue(id:string,input:UpdateRemoteSimpleQueue){const item=simpleQueues.find(queue=>queue.id===id);if(!item)throw new Error("no such item");Object.assign(item,{parent:input.parent??item.parent,queue:input.queue??item.queue,limitAt:input.limitAt??item.limitAt,priority:input.priority??item.priority,name:input.name??item.name,target:input.target??item.target,maxLimit:input.maxLimit??item.maxLimit,burstLimit:input.burstLimit??item.burstLimit,burstThreshold:input.burstThreshold??item.burstThreshold,burstTime:input.burstTime??item.burstTime,disabled:input.disabled??item.disabled,comment:input.comment??item.comment})}
  async deleteSimpleQueue(id:string){const index=simpleQueues.findIndex(queue=>queue.id===id);if(index<0)throw new Error("no such item");simpleQueues.splice(index,1)}
  async close(){}
 }

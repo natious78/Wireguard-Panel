@@ -64,8 +64,9 @@ export type BandwidthApplyResult = {
 
 const toBigInt = (value: string | bigint | null | undefined) => value === null || value === undefined ? null : BigInt(value);
 
-export async function getEffectivePeerBandwidth(peerId: string): Promise<EffectiveBandwidthPolicy> {
-  const result = await query<PolicyPeerRow>(
+export async function getEffectivePeerBandwidth(peerId: string, db?: PoolClient): Promise<EffectiveBandwidthPolicy> {
+  const run = db ? db.query.bind(db) : query;
+  const result = await run<PolicyPeerRow>(
     `SELECT p.id,p.router_id,p.name,p.client_ip,p.bandwidth_mode,p.bandwidth_profile_id,p.profile_id,
       p.download_limit_bps,p.upload_limit_bps,p.burst_download_bps,p.burst_upload_bps,
       p.burst_threshold_download_bps,p.burst_threshold_upload_bps,p.burst_time_seconds,
@@ -87,7 +88,7 @@ export async function getEffectivePeerBandwidth(peerId: string): Promise<Effecti
     ? peer.bandwidth_profile_id
     : peer.bandwidth_profile_id ?? peer.peer_profile_bandwidth_id;
   if (profileId) {
-    const profile = (await query<ProfileRow>("SELECT * FROM bandwidth_profiles WHERE id=$1 AND enabled=true", [profileId])).rows[0];
+    const profile = (await run<ProfileRow>("SELECT * FROM bandwidth_profiles WHERE id=$1 AND enabled=true", [profileId])).rows[0];
     if (profile) return profile.download_bps && profile.upload_bps ? policyFromValues("profile", profile.name, profile) : unlimitedPolicy(profile.name);
   }
 
@@ -101,7 +102,7 @@ export async function getEffectivePeerBandwidth(peerId: string): Promise<Effecti
     };
   }
 
-  const setting = await query<{ value: { mode?: string; downloadBps?: string | number | null; uploadBps?: string | number | null } }>(
+  const setting = await run<{ value: { mode?: string; downloadBps?: string | number | null; uploadBps?: string | number | null } }>(
     "SELECT value FROM settings WHERE key='bandwidth_defaults'",
   );
   const global = setting.rows[0]?.value;
@@ -139,9 +140,17 @@ export async function applyPeerBandwidthRemote(
   policy: EffectiveBandwidthPolicy,
   options: { force?: boolean; previousClientIp?: string | null } = {},
 ): Promise<BandwidthApplyResult> {
-  const [queues, queueTrees, mangleRules, filterRules] = await Promise.all([
+  const [initialQueues, queueTrees, mangleRules, filterRules] = await Promise.all([
     client.getSimpleQueues(), client.getQueueTrees(), client.getMangleRules(), client.getFilterRules(),
   ]);
+  let queues = initialQueues;
+  if (policy.uploadBps && policy.downloadBps && queues.some(queue => queue.comment.startsWith("wg-control:fair:") && queueTargetsIp(queue,peer.clientIp))) {
+    // Limit changes are already persisted. Drop this account from the fair group before installing its cap.
+    const { router_id } = await loadPeer(peer.id);
+    const { reconcileFairSharing } = await import("./fair-sharing");
+    await reconcileFairSharing(router_id);
+    queues = await client.getSimpleQueues();
+  }
   const owner = queueOwnershipComment(peer.id);
   const owned = queues.filter((queue) => queue.comment.trim() === owner);
   const desired = desiredSimpleQueue(peer, policy);
@@ -330,7 +339,7 @@ export function enabledFastTrackRules(rules: RemoteFilterRule[], peerIp?: string
     .map(rule=>({id:rule[".id"]??"",name:"FastTrack filter rule",target:rule.chain??"forward",comment:rule.comment??"Enabled FastTrack may bypass Simple Queues"}));
 }
 
-function advancedShapingConflicts(peerIp:string,trees:RemoteQueueTree[],mangleRules:RemoteMangleRule[]){
+export function advancedShapingConflicts(peerIp:string,trees:RemoteQueueTree[],mangleRules:RemoteMangleRule[]){
   const relevant=mangleRules.filter(rule=>!recordDisabled(rule)&&(recordTargetsIp(rule["src-address"],peerIp)||recordTargetsIp(rule["dst-address"],peerIp)));
   const packetMarks=new Set(relevant.map(rule=>rule["new-packet-mark"]).filter(Boolean));
   return trees.filter(tree=>!recordDisabled(tree)&&Boolean(tree["packet-mark"]&&packetMarks.has(tree["packet-mark"])))

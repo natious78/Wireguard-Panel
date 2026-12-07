@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { query, withTransaction } from "@/lib/db";
-import { decryptSecret, encryptSecret, opaqueToken } from "@/lib/security";
+import { decryptSecret, encryptSecret, opaqueToken, redactError } from "@/lib/security";
 import { extraProtocols, isPpp, type AccessProtocol, type PppService } from "@/lib/vpn-protocols";
 import { clientForRouter, getRouter, routerEndpoint, type RouterRow } from "./router-repository";
 
@@ -11,6 +11,7 @@ export const grantInput = z.object({
   profile: z.string().trim().min(1).max(100).default("default-encryption")
 });
 type Grant = {id:string; router_id:string; name:string; protocol:AccessProtocol; login:string; profile:string; secret_encrypted:string; state:string};
+export class UnavailableServiceError extends Error {}
 
 export async function pppOptions(routerId:string) {
   const router=await getRouter(routerId);
@@ -20,7 +21,10 @@ export async function pppOptions(routerId:string) {
     const services:PppService[]=["l2tp","sstp","ovpn"];
     const [profiles,...active]=await Promise.all([client.pppProfiles(), ...services.map(async service=>{
       const rows=await client.pppServerSettings(service).catch(() => []);
-      return rows.some(r=>["true","yes","1"].includes(String(r.enabled)) || ["false","no","0"].includes(String(r.disabled))) ? [service] : [];
+      const on = rows.some(r=>r.enabled !== undefined
+        ? ["true","yes","1"].includes(String(r.enabled))
+        : ["false","no","0"].includes(String(r.disabled)));
+      return on ? [service] : [];
     })]);
     return {profiles,services:active.flat()};
   }finally{await client.close();}
@@ -32,29 +36,38 @@ export async function createGrants(input: z.infer<typeof grantInput>) {
   const protocols = [...new Set(input.protocols)];
   if (protocols.some(isPpp)) {
     const available = await pppOptions(router.id);
-    if (!available.profiles.includes(input.profile) || protocols.some(p=>isPpp(p)&&!available.services.includes(p)))
-      throw new Error("Check the enabled PPP servers and profile on this router.");
+    if (!available.profiles.includes(input.profile)) throw new UnavailableServiceError("The selected PPP profile is unavailable on this router.");
+    const unavailable = protocols.filter(p=>isPpp(p)&&!available.services.includes(p));
+    if (unavailable.length) throw new UnavailableServiceError("Enable these PPP services on the router first: "+unavailable.join(", ")+".");
   }
-  if (protocols.some(p => !isPpp(p))) {
-    const agent = await query("SELECT 1 FROM vpn_agents WHERE router_id=$1 AND last_seen_at > now()-interval '90 seconds'", [router.id]);
-    if (!agent.rowCount) throw new Error("Pair the proxy container under VPN access and wait for its first check-in.");
-  }
-  // Commit the desired state before contacting RouterOS. A lost API reply can be reconciled by ownership.
+  // The companion consumes durable desired state on its next successful check-in.
+  // Saving an account must also work during a restart or before initial pairing.
   const ids = await withTransaction(async db => {
+    await db.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", ["vpn-account:" + input.requestId]);
+    const accounts = await db.query("SELECT router_id, name FROM vpn_accounts WHERE id=$1", [input.requestId]);
+    if (accounts.rows.some(account => account.router_id !== input.routerId || account.name !== input.name)) {
+      throw new Error("This account has changed. Reopen it under VPN access before adding services.");
+    }
     const result: string[] = [];
     for (const protocol of protocols) {
       const id = randomUUID();
       const login = protocol + "-" + id.slice(0, 12);
       const row = await db.query<{id:string}>(`INSERT INTO vpn_grants(id,request_id,router_id,name,protocol,login,profile,secret_encrypted)
         VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(request_id,protocol) DO UPDATE SET request_id=excluded.request_id
-        WHERE vpn_grants.router_id=excluded.router_id AND vpn_grants.name=excluded.name AND vpn_grants.profile=excluded.profile
+        WHERE vpn_grants.router_id=excluded.router_id AND vpn_grants.state<>'revoking'
+          AND (vpn_grants.protocol IN ('vless','vmess') OR vpn_grants.profile=excluded.profile)
         RETURNING id`, [id,input.requestId,router.id,input.name,protocol,login,input.profile,encryptSecret(isPpp(protocol) ? opaqueToken(24) : randomUUID())]);
-      if (!row.rows[0]) throw new Error("The pending request belongs to another subscriber.");
+      if (!row.rows[0]) throw new Error("This service is being revoked or already has a different PPP profile.");
       if (isPpp(protocol)) result.push(row.rows[0].id);
     }
     return result;
   });
-  for (const id of ids) await reconcilePpp(id);
+  const pendingPpp: string[] = [];
+  for (const id of ids) {
+    try { await reconcilePpp(id); }
+    catch { pendingPpp.push(id); }
+  }
+  return {pendingPpp};
 }
 
 export async function reconcilePpp(id: string) {
@@ -81,9 +94,12 @@ export async function reconcilePpp(id: string) {
         if (!remote.length) await client.createPppSecret({name:g.login, password:decryptSecret(g.secret_encrypted), service:g.protocol, profile:g.profile, comment:marker});
         const confirmed = matches(await client.listPppSecrets());
         if (confirmed.length !== 1 || !verify(confirmed[0]) || ["yes","true"].includes(String(confirmed[0].disabled))) throw new Error("PPP secret could not be verified. Retry in VPN access.");
-        await db.query("UPDATE vpn_grants SET state='active' WHERE id=$1",[id]);
+        await db.query("UPDATE vpn_grants SET state='active',last_error=NULL WHERE id=$1",[id]);
       }
     } finally { await client.close(); }
+  }).catch(async error => {
+    await query("UPDATE vpn_grants SET last_error=$2 WHERE id=$1 AND state<>'active'",[id,redactError(error)]);
+    throw error;
   });
 }
 

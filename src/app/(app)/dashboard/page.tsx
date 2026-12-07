@@ -4,6 +4,8 @@ import { PageHeader, Metric, StatusBadge } from "@/components/ui";
 import { query } from "@/lib/db";
 import { getStatusThresholds } from "@/server/settings";
 import { formatBytes } from "@/server/status";
+import { unavailableProxies } from "@/server/proxy-health";
+import { ProxyHealthWarning } from "@/components/proxy-health-warning";
 
 type Counts = { routers:string;connected:string;interfaces:string;peers:string;online:string;recent:string;offline:string;never:string;unreachable:string;disabled:string;expired:string;near_limit:string;over_limit:string;quota_disabled:string;rx:string;tx:string };
 type RouterCard = { id:string;name:string;management_ip:string;connection_status:string;stats_poll_status:string;routeros_version:string|null;identity:string|null;interfaces:string;peers:string;online:string;last_synced_at:Date|null;last_stats_success_at:Date|null };
@@ -12,7 +14,7 @@ export const metadata = { title: "Dashboard" };
 
 export default async function DashboardPage() {
   const thresholds = await getStatusThresholds();
-  const [countsResult, routersResult] = await Promise.all([
+  const [countsResult, routersResult, proxies] = await Promise.all([
     query<Counts>(`SELECT
       (SELECT count(*) FROM routers)::text routers,(SELECT count(*) FROM routers WHERE connection_status='connected')::text connected,
       (SELECT count(*) FROM wireguard_interfaces)::text interfaces,(SELECT count(*) FROM peers)::text peers,
@@ -30,6 +32,7 @@ export default async function DashboardPage() {
     query<RouterCard>(`SELECT r.id,r.name,r.management_ip,r.connection_status,r.stats_poll_status,r.routeros_version,r.identity,r.last_synced_at,r.last_stats_success_at,
       count(DISTINCT i.id)::text interfaces,count(DISTINCT p.id)::text peers,count(DISTINCT p.id) FILTER(WHERE NOT p.disabled AND NOT coalesce(p.remote_disabled,false) AND NOT p.expired AND p.quota_reached_at IS NULL AND r.stats_poll_status='reachable' AND p.last_handshake_at>now()-make_interval(secs=>$1))::text online
       FROM routers r LEFT JOIN wireguard_interfaces i ON i.router_id=r.id LEFT JOIN peers p ON p.router_id=r.id GROUP BY r.id ORDER BY r.name`, [thresholds.onlineSeconds]),
+    unavailableProxies(),
   ]);
   const c = countsResult.rows[0];
   const disconnected = Number(c.routers) - Number(c.connected);
@@ -48,6 +51,7 @@ export default async function DashboardPage() {
 
   return <>
     <PageHeader title="Operations overview" description="Last-handshake presence, quota enforcement, and RouterOS reachability across the estate." actions={<Link className="button button-primary" href="/peers?create=1"><Waypoints />Create peer</Link>} />
+    <ProxyHealthWarning initial={proxies} />
     <section className="metrics" aria-label="Key metrics">
       <Metric label="Routers" value={c.routers} foot={`${c.connected} connected · ${disconnected} unavailable`} icon={Router} />
       <Metric label="Interfaces" value={c.interfaces} foot="Discovered WireGuard interfaces" icon={Cable} />
