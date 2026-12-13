@@ -20,11 +20,12 @@ describe.skipIf(process.env.VPN_INTEGRATION!=="true")("dashboard user presence o
       VALUES($1,'example.test',$2,1,now())`,[id,randomUUID()]);
     return {id,name,interfaceId:iface.rows[0].id};
   }
-  async function key(r:Router,name:string,parent:string|null=null) {
+  async function key(r:Router,name:string,parent:string|null=null,handshake=true) {
     const id=randomUUID();
     await query(`INSERT INTO peers(id,router_id,interface_id,name,parent_peer_id,public_key,allowed_address,
       last_statistics_poll_at,last_handshake_at,remote_disabled)
-      VALUES($1,$2,$3,$4,$5,$6,'10.0.0.2/32',now(),now(),false)`,[id,r.id,r.interfaceId,name,parent,randomUUID()]);
+      VALUES($1,$2,$3,$4,$5,$6,'10.0.0.2/32',now(),CASE WHEN $7 THEN now() END,false)`,
+      [id,r.id,r.interfaceId,name,parent,randomUUID(),handshake]);
     return id;
   }
   async function grant(r:Router,accountId:string,name:string,protocol:AccessProtocol,count:number|null,slot=1) {
@@ -35,7 +36,7 @@ describe.skipIf(process.env.VPN_INTEGRATION!=="true")("dashboard user presence o
       [id,r.id,accountId,name,protocol,randomUUID(),slot,count]);
     return id;
   }
-  const snapshot=async()=>(await userPresence()).filter(row=>routers.has(row.routerId));
+  const snapshot=async(windows?:Parameters<typeof userPresence>[0])=>(await userPresence(windows)).filter(row=>routers.has(row.routerId));
   afterEach(async()=>{
     const ids=[[...routers]];
     await query("DELETE FROM vpn_grants WHERE router_id=ANY($1::uuid[])",ids);
@@ -58,9 +59,10 @@ describe.skipIf(process.env.VPN_INTEGRATION!=="true")("dashboard user presence o
     await grant(b,namesake,name,"ovpn",1);
     const rows=await snapshot();
     expect(rows).toHaveLength(2);
+    const defaults={activity:null,unreachable:false,expiringSoon:false,expiresAt:null,nearQuota:false,quotaPercent:null};
     expect(rows).toEqual(expect.arrayContaining([
-      {id:owner,routerId:a.id,router:a.name,name,status:"online",partial:false,protocols:["sstp","vless","wireguard"]},
-      {id:namesake,routerId:b.id,router:b.name,name,status:"online",partial:false,protocols:["ovpn"]},
+      {...defaults,id:owner,routerId:a.id,router:a.name,name,status:"online",partial:false,protocols:["sstp","vless","wireguard"]},
+      {...defaults,id:namesake,routerId:b.id,router:b.name,name,status:"online",partial:false,protocols:["ovpn"]},
     ]));
     await query("UPDATE peers SET last_handshake_at=NULL WHERE id=$1",[owner]);
     expect((await snapshot()).find(row=>row.id===owner)?.protocols).toContain("wireguard");
@@ -69,14 +71,62 @@ describe.skipIf(process.env.VPN_INTEGRATION!=="true")("dashboard user presence o
   });
 
   it("keeps provisioned but idle services, never-connected keys and old handshakes offline",async()=>{
-    const r=await router(),id=randomUUID(),old=await key(r,"Old"),never=await key(r,"Never");
+    const r=await router(),id=randomUUID(),old=await key(r,"Old"),never=await key(r,"Never",null,false);
     for (const protocol of ["sstp","ovpn","l2tp","vless","vmess"] as const) await grant(r,id,"Idle",protocol,0);
-    const {onlineSeconds}=await getStatusThresholds();
-    await query("UPDATE peers SET last_handshake_at=now()-make_interval(secs=>$2) WHERE id=$1",[old,onlineSeconds+1]);
-    await query("UPDATE peers SET last_handshake_at=NULL WHERE id=$1",[never]);
+    const {recentSeconds}=await getStatusThresholds();
+    await query("UPDATE peers SET last_handshake_at=now()-make_interval(secs=>$2) WHERE id=$1",[old,recentSeconds+1]);
     const rows=await snapshot();
     expect(rows).toHaveLength(3);
-    for (const row of rows) expect(row).toMatchObject({status:"offline",partial:false,protocols:[]});
+    for (const row of rows) expect(row).toMatchObject({
+      status:"offline",activity:row.id===never?"never":null,partial:false,protocols:[],
+    });
+  });
+
+  it("uses configured handshake windows and only labels confirmed offline accounts recently active",async()=>{
+    const r=await router(),id=await key(r,"Tablet owner",null,false);
+    await query("UPDATE vpn_account_policies SET connection_limit=3 WHERE account_id=$1",[id]);
+    const tablet=await key(r,"Tablet",id);
+    await query("UPDATE peers SET last_handshake_at=now()-interval '5 minutes' WHERE id=$1",[tablet]);
+    expect(await snapshot([120,90,600])).toMatchObject([{id,status:"offline",activity:"recent",protocols:[]}]);
+    expect(await snapshot([120,90,240])).toMatchObject([{id,status:"offline",activity:null,protocols:[]}]);
+    expect(await snapshot([360,90,600])).toMatchObject([{id,status:"online",activity:null,protocols:["wireguard"]}]);
+    const login=await grant(r,id,"Tablet owner","vless",1);
+    expect(await snapshot([120,90,600])).toMatchObject([{id,status:"online",activity:null,protocols:["vless"]}]);
+    await query("UPDATE vpn_grants SET connections_observed_at=NULL WHERE id=$1",[login]);
+    expect(await snapshot([120,90,600])).toMatchObject([{id,status:"unknown",activity:null,unreachable:false}]);
+  });
+
+  it("does not claim never connected when any login lacks history or the account has prior activity",async()=>{
+    const r=await router(),mixed=await key(r,"Mixed",null,false),past=await key(r,"Past",null,false);
+    const known=await key(r,"Previously seen",null,false),invalid=await key(r,"Invalid",null,false);
+    await grant(r,mixed,"Mixed","l2tp",0);
+    await query("UPDATE vpn_account_policies SET last_activity_at=now()-interval '2 days' WHERE account_id=$1",[past]);
+    await query("UPDATE peers SET last_online_at=now()-interval '1 day' WHERE id=$1",[known]);
+    await query("UPDATE peers SET last_handshake_parse_valid=false WHERE id=$1",[invalid]);
+    const rows=await snapshot();
+    expect(rows).toHaveLength(4);
+    for (const row of rows) expect(row).toMatchObject({status:row.id===invalid?"unknown":"offline",activity:null});
+  });
+
+  it("reports seven-day expiry and 80% quota independently of presence, once per unblocked account",async()=>{
+    const r=await router(),both=await key(r,"Both"),below=await key(r,"Below"),exhausted=await key(r,"Exhausted");
+    const expired=await key(r,"Expired"),proxy=randomUUID();
+    await grant(r,both,"Both","vless",1);
+    await grant(r,proxy,"Proxy","vmess",0);
+    const until=new Date(Date.now()+6*86400000).toISOString();
+    await query(`UPDATE vpn_account_policies SET quota_limit_bytes=1000,period_rx_bytes=303,period_tx_bytes=497,
+      expires_at=$2 WHERE router_id=$1`,[r.id,until]);
+    await query("UPDATE vpn_account_policies SET period_tx_bytes=496,expires_at=now()+interval '8 days' WHERE account_id=$1",[below]);
+    await query("UPDATE vpn_account_policies SET period_tx_bytes=697 WHERE account_id=$1",[exhausted]);
+    await query("UPDATE vpn_account_policies SET expires_at=now() WHERE account_id=$1",[expired]);
+    await query("UPDATE vpn_account_policies SET period_tx_bytes=521 WHERE account_id=$1",[proxy]);
+    const rows=await snapshot();
+    expect(rows).toHaveLength(5);
+    expect(rows.find(u=>u.id===both)).toMatchObject({status:"online",expiresAt:until,expiringSoon:true,nearQuota:true,quotaPercent:80});
+    expect(rows.find(u=>u.id===below)).toMatchObject({status:"online",expiringSoon:false,nearQuota:false,quotaPercent:79.9});
+    expect(rows.find(u=>u.id===exhausted)).toMatchObject({status:"quota",expiringSoon:false,nearQuota:false,quotaPercent:100});
+    expect(rows.find(u=>u.id===expired)).toMatchObject({status:"expired",activity:null,expiringSoon:false,nearQuota:false});
+    expect(rows.find(u=>u.id===proxy)).toMatchObject({status:"offline",expiringSoon:true,nearQuota:true,quotaPercent:82.4});
   });
 
   it("distinguishes disabled, expired and exhausted subscribers from uncertain or genuinely active WireGuard users",async()=>{
@@ -96,7 +146,7 @@ describe.skipIf(process.env.VPN_INTEGRATION!=="true")("dashboard user presence o
     expect(rows.filter(row=>row.status==="online").map(row=>row.id)).toEqual([online]);
     for (const [id,status] of [[disabled,"disabled"],[expired,"expired"],[quota,"quota"],[invalid,"unknown"],
       [future,"unknown"],[stale,"unknown"],[unreachable,"unknown"]]) {
-      expect(rows.find(row=>row.id===id)).toMatchObject({status,partial:false,protocols:[]});
+      expect(rows.find(row=>row.id===id)).toMatchObject({status,activity:null,unreachable:id===unreachable,partial:false,protocols:[]});
     }
   });
 

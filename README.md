@@ -189,7 +189,9 @@ Before an edit, enable/disable, regeneration, or deletion, the application fetch
 
 ## Presence and handshake status
 
-Open **Dashboard → Users** to see who is online and which protocols they are using. The card counts each subscriber once per router, even with multiple devices. Select **All users** to include offline and blocked accounts. Search by name or router, filter by active protocol, or select a user to open their account. The dashboard refreshes every 30 seconds while visible.
+Open **Dashboard → Users** and select a status, account alert or active protocol to see the matching users. **View users** opens the full list. Search by name or router, sort the results, or select a user to open their account. The dashboard refreshes every 30 seconds while visible.
+
+The online count includes each subscriber once per router. A subscriber using two protocols appears under both. Recently active and never-connected WireGuard users have separate counts from offline users. Unreachable routers and missing readings stay separate from confirmed offline users. **Expiring soon** covers the next seven days. **Near quota** starts at 80% of the current allowance. Both alerts can apply to a connected user.
 
 WireGuard uses the configured handshake window. L2TP, SSTP and OpenVPN use verified RouterOS sessions. VLESS and VMess use active connections reported by the Xray companion. Update both the panel and companion for per-protocol reporting. Missing or stale observations show **Unknown**, or **Partial data** alongside confirmed connections. An account with a configured protocol only shows its badge while that protocol is active.
 
