@@ -1,4 +1,7 @@
 .account-layout {display:grid;gap:20px;min-width:0}
+.traffic-history-link {display:inline-flex;align-items:center;min-height:44px;font-size:13px;font-weight:600;color:var(--primary)}
+.traffic-history-link:hover {text-decoration:underline}
+.account-detail-grid .card-header {flex-wrap:wrap}
 .account-header {align-items:center;margin:0}
 .account-header .page-title {font-size:clamp(25px,2.4vw,36px);line-height:1.13}
 .account-header .page-subtitle {margin:6px 0 0}

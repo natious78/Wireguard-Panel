@@ -1,0 +1,134 @@
+.traffic-report {
+  --bar-down: var(--primary);
+  --bar-up: var(--blue);
+  font-variant-numeric: tabular-nums;
+}
+.traffic-report .page-subtitle { overflow-wrap: anywhere; }
+.traffic-report .page-subtitle strong { color: var(--text); font-weight: 600; }
+.traffic-report .account-back { min-height: 36px; margin-block: -6px; }
+.traffic-report .account-back:hover { color: var(--primary); }
+.traffic-report .button { min-height: 44px; }
+.report-panel { padding: 0 24px 24px; }
+.traffic-filter {
+  display: flex;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 18px 24px 20px;
+  border-bottom: 1px solid var(--border);
+  margin: 0 -24px;
+}
+.traffic-inputs, .traffic-presets { display: flex; align-items: flex-end; gap: 12px; }
+.traffic-presets { gap: 4px; background: var(--surface-2); border-radius: 10px; padding: 3px; }
+.traffic-presets button {
+  min-height: 44px; background: transparent; color: var(--muted); font-size: 13px;
+  font-weight: 600; border: 1px solid transparent; border-radius: 8px; padding: 5px 13px;
+  transition: background .16s, color .16s;
+}
+.traffic-presets button:hover { color: var(--text); }
+.traffic-presets button[aria-pressed=true] {
+  color: var(--primary); background: var(--surface); border-color: var(--border);
+  box-shadow: 0 1px 3px #0001;
+}
+.traffic-inputs label { display: grid; gap: 5px; font-size: 13px; font-weight: 600; color: var(--muted); min-width: 0; }
+.traffic-inputs input {
+  border: 1px solid var(--border); border-radius: 8px; min-height: 44px; background: var(--surface);
+  color: var(--text); font-size: 14px; padding: 8px 11px; font-weight: 500; width: 100%; min-width: 0;
+}
+.traffic-inputs .button { font-size: 14px; min-width: 106px; }
+[data-theme=dark] .traffic-inputs .button { color: var(--sidebar); }
+.traffic-filter p { color: var(--danger); flex-basis: 100%; margin: 0; font-size: 14px; }
+.report-period, .report-chart figcaption, .report-chart figcaption span, .report-totals dt {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px;
+}
+.report-period { padding: 20px 0; justify-content: space-between; }
+.report-period h2 { font-size: 17px; margin: 0; letter-spacing: -.025em; }
+.report-period span, .report-daily .card-header span, .report-chart figcaption span {
+  color: var(--muted); font-size: 13px; font-weight: 500;
+}
+.report-totals { margin: 0; display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); }
+.report-totals > div { padding-left: 32px; border-left: 1px solid var(--border); }
+.report-totals > div:first-child { padding-left: 0; border: none; }
+.report-totals dt { color: var(--muted); font-size: 14px; font-weight: 550; }
+.report-totals dt svg { width: 17px; height: 17px; }
+.report-totals dd { font-size: clamp(24px, 2.2vw, 34px); font-weight: 700; margin: 4px 0 0; line-height: 1.2; letter-spacing: -.04em; }
+.traffic-report .download { color: var(--bar-down); }
+.traffic-report .upload { color: var(--bar-up); }
+.report-note {
+  margin-top: 20px; padding: 10px 12px; border-radius: 8px; display: flex; gap: 9px;
+  align-items: flex-start; font-size: 13px; line-height: 1.55; background: var(--warning-soft); color: var(--warning);
+}
+.report-note svg { flex: none; width: 17px; height: 17px; margin-top: 2px; }
+.report-chart { margin: 24px 0 0; border-top: 1px solid var(--border); padding-top: 18px; }
+.report-chart figcaption { justify-content: space-between; font-size: 15px; font-weight: 650; }
+.report-chart i { background: currentColor; display: block; }
+.report-chart figcaption i { width: 10px; height: 10px; border-radius: 3px; margin-left: 8px; }
+.plot-area { position: relative; margin: 24px 10px 26px 72px; height: clamp(155px, 21vh, 235px); }
+.plot-gridline { position: absolute; width: 100%; border-top: 1px dashed var(--border); }
+.plot-gridline span { position: absolute; right: calc(100% + 12px); transform: translateY(-50%); }
+.plot-gridline span, .plot-label { color: var(--muted); font-size: 12px; white-space: nowrap; }
+.plot-columns { display: flex; height: 100%; }
+.plot-column { flex: 1; position: relative; display: flex; justify-content: center; min-width: 0; border-radius: 4px; }
+.plot-stack { display: flex; flex-direction: column; justify-content: end; width: min(60%, 52px); height: 100%; }
+.plot-stack i:first-child, .plot-stack i:only-child { border-radius: 4px 4px 0 0; }
+.plot-stack b { color: var(--faint); text-align: center; }
+.plot-column:is(:hover, :focus) { background: color-mix(in srgb, var(--primary), transparent 92%); }
+.plot-label { position: absolute; top: calc(100% + 9px); }
+.plot-tip {
+  display: none; pointer-events: none; position: absolute; bottom: 58%; width: max-content;
+  max-width: 188px; z-index: 3; background: var(--surface-raised); color: var(--text);
+  border: 1px solid var(--border); border-radius: 10px; box-shadow: var(--shadow);
+  padding: 12px 14px; font-size: 13px;
+}
+.plot-tip.align-start { left: 0; }
+.plot-tip.align-end { right: 0; }
+.plot-tip span { display: flex; justify-content: space-between; gap: 14px; }
+.plot-column:is(:hover,:focus) .plot-tip { display: grid; gap: 4px; }
+.report-daily { scroll-margin-top: 80px; overflow: hidden; }
+.report-daily table { width: 100%; min-width: 0; table-layout: fixed; }
+.report-daily :is(td,th) { text-align: right; padding: 12px 20px; font-size: 14px; }
+.report-daily th:first-child { text-align: left; }
+.report-daily tbody th { background: transparent; letter-spacing: normal; text-transform: none; font-weight: 500; color: var(--text); }
+.report-daily th small { color: var(--warning); margin-inline-start: 10px; font-size: 12px; }
+.report-daily thead th { padding-block: 0; font-size: 12px; }
+.report-daily thead a { display: inline-flex; gap: 6px; align-items: center; min-height: 44px; }
+.report-daily thead a:hover, .report-daily [aria-sort=ascending], .report-daily [aria-sort=descending] { color: var(--primary); }
+.report-daily thead svg { width: 14px; height: 14px; }
+.report-daily td[colspan] { color: var(--muted); }
+@media (max-width: 1180px) {
+  .traffic-filter { flex-direction: column; align-items: stretch; }
+  .traffic-presets button, .traffic-inputs label { flex: 1; }
+}
+@media (max-width: 720px) {
+  .report-panel { padding: 0 16px 18px; }
+  .traffic-filter { margin: 0 -16px; padding: 14px 16px; }
+  .traffic-presets { display: grid; grid-template-columns: 1fr 1fr; }
+  .traffic-presets button { padding: 4px 3px; }
+  .traffic-inputs { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 10px; }
+  .traffic-inputs input { padding: 7px; }
+  .traffic-inputs .button { grid-column: 1 / -1; }
+  .report-period { padding: 16px 0; gap: 3px; }
+  .report-totals { grid-template-columns: 1fr 1fr; row-gap: 16px; }
+  .report-totals > div:first-child { grid-column: 1 / -1; }
+  .report-totals > div:nth-child(2) { border: none; padding: 0; }
+  .report-totals > div:last-child { padding-left: 16px; }
+  .report-totals dd { font-size: 22px; }
+  .report-totals > div:first-child dd { font-size: 30px; }
+  .plot-area { margin-inline: 60px 14px; }
+  .plot-label.hide-narrow { display: none; }
+  .plot-gridline span { right: calc(100% + 6px); }
+  .report-daily :is(td,th) { font-size: 12px; padding-inline: 6px; white-space: normal; overflow-wrap: anywhere; }
+  .report-daily th small { display: block; margin: 0; }
+  .report-daily thead th { font-size: 12px; letter-spacing: 0; text-transform: none; }
+  .report-daily thead a { gap: 3px; }
+  .report-daily thead svg { width: 11px; height: 11px; flex: none; }
+  .report-daily thead [aria-sort=none] svg { display: none; }
+  .traffic-report .page-header.account-header { display: grid; grid-template-columns: minmax(0,1fr) auto; align-items: center; gap: 10px; }
+  .traffic-report .page-header .button { width: auto; padding-inline: 10px; }
+  .traffic-report .page-header .page-title { font-size: clamp(20px,6vw,25px); }
+  .report-totals dd { font-size: clamp(18px,5.25vw,22px); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .traffic-presets button { transition: none; }
+}

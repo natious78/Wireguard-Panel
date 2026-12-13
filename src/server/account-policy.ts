@@ -60,16 +60,27 @@ export async function rollAccountPeriod(db:PoolClient,routerId:string,accountId:
     quota_period_started_at=$3,quota_period_ends_at=$4 WHERE router_id=$1 AND account_id=$2`,[routerId,accountId,w.start,w.end]);
 }
 export async function recordAccountTraffic(db:PoolClient,routerId:string,accountId:string,
-  rxDelta:bigint,txDelta:bigint,observedAt=new Date(),lastActivity:Date|null=null) {
+  rxDelta:bigint,txDelta:bigint,observedAt=new Date(),lastActivity:Date|null=null,partial=false) {
   if (rxDelta<0n || txDelta<0n) throw new Error("Negative traffic delta.");
   await rollAccountPeriod(db,routerId,accountId);
-  await db.query(`UPDATE vpn_account_policies SET lifetime_rx_bytes=lifetime_rx_bytes+$3,lifetime_tx_bytes=lifetime_tx_bytes+$4,
+  // Charge the day of observation, even if a delayed report follows a quota reset.
+  await db.query(`WITH charged AS (
+    UPDATE vpn_account_policies SET lifetime_rx_bytes=lifetime_rx_bytes+$3,lifetime_tx_bytes=lifetime_tx_bytes+$4,
     period_rx_bytes=period_rx_bytes+CASE WHEN $5>=coalesce(quota_period_started_at,'-infinity') THEN $3 ELSE 0 END,
     period_tx_bytes=period_tx_bytes+CASE WHEN $5>=coalesce(quota_period_started_at,'-infinity') THEN $4 ELSE 0 END,
     last_usage_poll_at=greatest(last_usage_poll_at,$5),last_activity_at=greatest(last_activity_at,$6,
       CASE WHEN $3::bigint>0 OR $4::bigint>0 THEN $5 END)
-    WHERE router_id=$1 AND account_id=$2`,[routerId,accountId,rxDelta.toString(),txDelta.toString(),observedAt,
-    lastActivity]);
+    WHERE router_id=$1 AND account_id=$2
+    RETURNING router_id,account_id
+  )
+  INSERT INTO vpn_account_daily_usage AS daily
+    (router_id,account_id,usage_date,rx_bytes,tx_bytes,sample_count,last_sample_at,is_partial)
+  SELECT router_id,account_id,($5::timestamptz AT TIME ZONE 'UTC')::date,$3,$4,1,$5,$7 FROM charged
+  ON CONFLICT (router_id,account_id,usage_date) DO UPDATE SET
+    rx_bytes=daily.rx_bytes+excluded.rx_bytes, tx_bytes=daily.tx_bytes+excluded.tx_bytes,
+    sample_count=daily.sample_count+1, last_sample_at=greatest(daily.last_sample_at,excluded.last_sample_at),
+    is_partial=daily.is_partial OR excluded.is_partial`,
+    [routerId,accountId,rxDelta.toString(),txDelta.toString(),observedAt,lastActivity,partial]);
 }
 type CounterSample={routerId:string;accountId:string;grantId:string;streamId:string;rxBytes:bigint;txBytes:bigint;
   observedAt:Date;countFirst?:boolean;allowReset?:boolean};
@@ -89,6 +100,7 @@ export async function recordAccountCounters(db:PoolClient,s:CounterSample) {
     return {delta:0n,value:old};
   };
   const rx=next(s.rxBytes,previous?.rx_bytes),tx=next(s.txBytes,previous?.tx_bytes);
+  if (previous && +previous.observed_at===+s.observedAt && rx.delta===0n && tx.delta===0n) return;
   await db.query(`INSERT INTO vpn_account_counter_streams(grant_id,stream_id,rx_bytes,tx_bytes,observed_at)
     VALUES($1,$2,$3,$4,$5) ON CONFLICT(grant_id,stream_id) DO UPDATE SET rx_bytes=excluded.rx_bytes,
     tx_bytes=excluded.tx_bytes,observed_at=excluded.observed_at`,[s.grantId,s.streamId,rx.value.toString(),tx.value.toString(),s.observedAt]);

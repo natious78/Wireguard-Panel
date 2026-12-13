@@ -1,5 +1,5 @@
 import type { PoolClient } from "pg";
-import { recordAccountCounters } from "./account-policy";
+import { recordAccountCounters, recordAccountTraffic } from "./account-policy";
 import type { PppGrant } from "./ppp-policy";
 import { rosBoolean, parseRouterDurationSeconds } from "./routeros/normalize";
 import type { RouterOsClient } from "./routeros/types";
@@ -42,6 +42,10 @@ export async function persistPppUsage(db:PoolClient,g:MeterGrant,observedAt:Date
   if (!grant || (grant.stats_updated_at && +new Date(grant.stats_updated_at)>+observedAt)) return;
   const logout=lastLogout && !/1970|never/i.test(lastLogout) ? lastLogout : null;
   let gap=Boolean(!reading.persistent && logout && grant.last_ppp_logout!==logout);
+  // A successful check with no active sessions is a measured idle day.
+  if (reading.samples?.length===0 && (!grant.stats_updated_at || +grant.stats_updated_at<+observedAt)) {
+    await recordAccountTraffic(db,g.router_id,g.request_id,0n,0n,observedAt);
+  }
   for (const sample of reading.samples ?? []) {
     const previous=(await db.query("SELECT rx_bytes,tx_bytes FROM vpn_account_counter_streams WHERE grant_id=$1 AND stream_id=$2",
       [g.id,sample.streamId])).rows[0];

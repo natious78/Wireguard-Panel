@@ -28,6 +28,8 @@ export async function aggregateAndRetainTraffic() {
     const raw=await db.query("DELETE FROM traffic_snapshots WHERE captured_at<now()-($1::text||' hours')::interval",[policy.rawTrafficHours]);
     const hours=await db.query("DELETE FROM traffic_usage_aggregates WHERE bucket_type='hour' AND bucket_start<now()-($1::text||' days')::interval",[policy.hourlyDays]);
     const days=await db.query("DELETE FROM traffic_usage_aggregates WHERE bucket_type='day' AND bucket_start<now()-($1::text||' months')::interval",[policy.dailyMonths]);
+    await db.query(`DELETE FROM vpn_account_daily_usage
+      WHERE usage_date < ((now() AT TIME ZONE 'UTC') - make_interval(months => $1))::date`,[policy.dailyMonths]);
     return{hourlyBucketsUpdated:hourly.rowCount??0,rawDeleted:raw.rowCount??0,hourlyDeleted:hours.rowCount??0,dailyDeleted:days.rowCount??0};
   });
 }

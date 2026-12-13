@@ -94,7 +94,8 @@ async function recordObservation(peerId:string,remote:RemoteWireGuardPeer,policy
     const previousTx = peer.last_observed_tx_bytes === null ? null : BigInt(peer.last_observed_tx_bytes);
     const deltaRx = counterDelta(previousRx, remote.rxBytes);
     const deltaTx = counterDelta(previousTx, remote.txBytes);
-    await recordAccountTraffic(db,peer.router_id,peer.id,deltaRx,deltaTx,now,remote.lastHandshakeParseValid?remote.lastHandshakeAt:null);
+    const reset=(previousRx!==null && previousRx>remote.rxBytes) || (previousTx!==null && previousTx>remote.txBytes);
+    await recordAccountTraffic(db,peer.router_id,peer.id,deltaRx,deltaTx,now,remote.lastHandshakeParseValid?remote.lastHandshakeAt:null,reset);
     await db.query("SELECT set_config('wg.policy_mirror','on',true)");
     const previousUsed = BigInt(peer.period_rx_bytes) + BigInt(peer.period_tx_bytes);
     let periodRx = BigInt(peer.period_rx_bytes);
