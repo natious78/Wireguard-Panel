@@ -33,13 +33,14 @@ export function accountConnections(checkAdmission) {
   const active = new Map(); // account -> (protocol, canonical source address) -> slot
 
   function apply(grants) {
-    const previous = vmess, limits = new Map();
+    const previous = vmess, limits = new Map(), current = new Map();
     vless = new Map();
     vmess = new Map();
     for (const grant of grants) {
       const id = grant.uuid.replaceAll("-", "").toLowerCase();
       if (grant.protocol === "vless") vless.set(id, grant);
       else vmess.set(id, {grant, decoder:previous.get(id)?.decoder ?? authDecoder(id)});
+      current.set(grant.id,grant);
       limits.set(grant.accountId, grant.connectionLimit ?? Infinity);
     }
     // Preserve the longest continuously connected addresses on a reduction.
@@ -47,7 +48,14 @@ export function accountConnections(checkAdmission) {
       const keep = limits.get(account) ?? 0;
       let index = 0;
       for (const slot of addresses.values()) {
-        if (index++ >= keep) for (const close of slot.sockets) close();
+        // A surviving account or shared source must not keep an old credential live.
+        for (const [disconnect, grant] of slot.sockets) {
+          const next = current.get(grant.id);
+          if (!next || next.accountId !== account || next.protocol !== grant.protocol ||
+              next.uuid !== grant.uuid || (next.expiresAt && Date.parse(next.expiresAt) <= Date.now()))
+            disconnect();
+        }
+        if (slot.sockets.size && index++ >= keep) for (const disconnect of slot.sockets.keys()) disconnect();
       }
     }
   }
@@ -66,7 +74,7 @@ export function accountConnections(checkAdmission) {
       if (addresses.size >= (grant.connectionLimit ?? Infinity)) return;
       // Reserve before yielding for mixed-service checks. Parallel streams for
       // the same protocol and address share one pending admission decision.
-      slot = {sockets:new Set(), approved:!grant.checkAdmission};
+      slot = {sockets:new Map(), approved:!grant.checkAdmission};
       addresses.set(key, slot);
       active.set(account, addresses);
       if (grant.checkAdmission) {
@@ -75,9 +83,13 @@ export function accountConnections(checkAdmission) {
           .then(ok => slot.approved = ok === true).catch(() => false);
       }
     }
-    slot.sockets.add(close);
+    slot.sockets.set(disconnect,grant);
+    function disconnect() {
+      release();
+      close();
+    }
     function release() {
-      if (!slot.sockets.delete(close)) return;
+      if (!slot.sockets.delete(disconnect)) return;
       if (!slot.sockets.size) {
         slot.controller?.abort();
         addresses.delete(key);
@@ -88,13 +100,21 @@ export function accountConnections(checkAdmission) {
   }
 
   function report() {
-    const connectedAccounts = {};
+    const connectedAccounts = {}, connectedGrants = {};
     for (const [account,addresses] of active) {
       let count = 0;
-      for (const slot of addresses.values()) if (slot.approved) count++;
+      for (const slot of addresses.values()) {
+        if (!slot.approved) continue;
+        count++;
+        // Several streams or credentials can share one protocol/source slot.
+        // Each live credential contributes at most once to this slot.
+        const ids = new Set();
+        for (const grant of slot.sockets.values()) ids.add(grant.id);
+        for (const id of ids) connectedGrants[id] = (connectedGrants[id] ?? 0) + 1;
+      }
       if (count) connectedAccounts[account] = count;
     }
-    return {connectionVersion:1, connectedAccounts};
+    return {connectionVersion:1, connectedAccounts, connectedGrants};
   }
 
   return {apply, admit, report};

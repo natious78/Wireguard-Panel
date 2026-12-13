@@ -32,6 +32,19 @@ describe("PPP session selection",()=>{
     expect(denied(2,2)).toEqual(["*4","*3","*2","*1"]);
     expect(denied(null)).toEqual([]);
   });
+  it("reports actual sessions per login and service while isolating unknown identities",()=>{
+    const observed=(active:Row[],credentials=secrets)=>{
+      const {byGrant}=planPppConnections(slots,one,credentials,active);
+      return slots.map(g=>byGrant.get(g.id));
+    };
+    expect(observed(sessions)).toEqual([2,1,1]);
+    expect(observed([sessions[0],session(grant("ovpn"),12,"2m")])).toEqual([1,0,0]);
+    expect(observed([sessions[0],{...sessions[2],service:"ovpn"}])).toEqual([1,null,0]);
+    expect(observed([sessions[0],{...sessions[2],radius:"yes"}])).toEqual([1,null,0]);
+    expect(observed([sessions[0],{...sessions[2],".id":"*1"}])).toEqual([null,null,0]);
+    expect(observed(sessions,secrets.slice(1))).toEqual([null,1,1]);
+    expect(observed(sessions,[{...secrets[0],comment:"operator"},...secrets.slice(1)])).toEqual([null,1,1]);
+  });
   it("never removes unidentified, RADIUS, or unmanaged sessions",()=>{
     const check=(ss:Row[],rows=secrets)=>{
       const plan=planPppConnections(slots,one,rows,ss);
@@ -55,6 +68,11 @@ describe.skipIf(process.env.VPN_INTEGRATION!=="true")("PPP device credentials an
   const capacity=async(n:number)=>query("UPDATE vpn_account_policies SET connection_limit=$2 WHERE account_id=$1",[accountId,n]);
   const counts=async()=>(await query(`SELECT ppp_connections,ppp_observed_at,ppp_connection_error FROM vpn_account_policies
       WHERE account_id=$1`,[accountId])).rows[0];
+  const observations=async()=>(await query<{active_connections:number|null;connections_observed_at:Date|null}>(`
+    SELECT active_connections,connections_observed_at FROM vpn_grants
+    WHERE router_id=$1 AND request_id=$2 AND protocol IN ('l2tp','ovpn','sstp') ORDER BY protocol,device_slot`,
+    [routerId,accountId])).rows;
+  const presence=async()=>(await observations()).map(g=>g.active_connections);
   const add=(request=randomUUID())=>addPppDevice(routerId,accountId,rows[0].id,request);
   const credentials=async()=>{
     const secrets=await new MockRouterOsClient().listPppSecrets();
@@ -161,20 +179,48 @@ describe.skipIf(process.env.VPN_INTEGRATION!=="true")("PPP device credentials an
     let active=[session(rows[0],1,"15m"),session(rows[1],2,"4s"),session(device,3,"4m"),session(grant("sstp"),4,"9s")];
     const list=vi.spyOn(p,"listPppSessions").mockImplementation(async()=>active);
     const remove=vi.spyOn(p,"disconnectPppSession").mockImplementation(async id=>{active=active.filter(r=>r[".id"]!==id);});
+    expect(await presence()).toEqual([null,null,null,null]);
     expect(await pollPppConnections(routerId)).toMatchObject({disconnected:1,failed:0});
     expect(remove).toHaveBeenCalledWith("*2");
     expect(await counts()).toMatchObject({ppp_connections:2,ppp_connection_error:null});
+    expect(await presence()).toEqual([1,1,0,0]);
     await capacity(1);
     expect(await pollPppConnections(routerId)).toMatchObject({disconnected:1,failed:0});
     expect(active.map(r=>r[".id"])).toEqual(["*1","*4"]);
     const good=await counts();
     expect(good).toMatchObject({ppp_connections:1,ppp_connection_error:null});
+    expect(await presence()).toEqual([1,0,0,0]);
+    expect((await observations()).every(g=>g.connections_observed_at?.getTime()===good.ppp_observed_at.getTime())).toBe(true);
     list.mockRejectedValueOnce(Error("offline"));
     expect((await pollPppConnections(routerId)).failed).toBe(1);
     expect(await counts()).toMatchObject({ppp_connections:1,ppp_observed_at:good.ppp_observed_at,ppp_connection_error:expect.any(String)});
+    expect(await presence()).toEqual([null,null,null,null]);
     active=[];
     await pollPppConnections(routerId);
     expect(await counts()).toMatchObject({ppp_connections:0,ppp_connection_error:null});
+    expect(await presence()).toEqual([0,0,0,0]);
+  });
+  it("updates changed protocols, invalidates ambiguous observations and preserves newer and non-PPP reports",async()=>{
+    await capacity(3);
+    await createGrants({routerId,requestId:accountId,name:"Subscriber",protocols:["vless"],profile:"default-encryption"});
+    await query("UPDATE vpn_grants SET active_connections=2,connections_observed_at=now() WHERE request_id=$1 AND protocol='vless'",[accountId]);
+    const sessions=vi.spyOn(p,"listPppSessions").mockResolvedValue([session(rows[1],1,"15m")]);
+    await pollPppConnections(routerId);
+    expect(await presence()).toEqual([0,1,0]);
+    sessions.mockResolvedValue([session(rows[2],3,"10s"),{...session(rows[1],1,"15m"),"session-id":""}]);
+    expect((await pollPppConnections(routerId)).failed).toBe(1);
+    expect(await presence()).toEqual([0,null,1]);
+    sessions.mockResolvedValue([session(rows[0],4,"10s")]);
+    await pollPppConnections(routerId);
+    expect(await presence()).toEqual([1,0,0]);
+    await query("UPDATE vpn_grants SET connections_observed_at=now()+interval '1 minute' WHERE id=$1",[rows[0].id]);
+    sessions.mockResolvedValue([]);
+    await pollPppConnections(routerId);
+    expect(await presence()).toEqual([1,0,0]);
+    sessions.mockRejectedValueOnce(Error("offline"));
+    await pollPppConnections(routerId);
+    expect(await presence()).toEqual([1,null,null]);
+    expect((await query("SELECT active_connections FROM vpn_grants WHERE request_id=$1 AND protocol='vless'",[accountId])).rows[0].active_connections).toBe(2);
   });
   it("rechecks recycled session IDs, removed sessions, drift and unconfirmed disconnects",async()=>{
     const older=session(rows[0],1,"4m"),newer=session(rows[1],2,"4s");

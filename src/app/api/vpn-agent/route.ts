@@ -21,9 +21,10 @@ export async function POST(request: Request) {
   const samples = z.array(z.object({grantId:z.string().uuid(),epoch:z.string().uuid(),rxBytes:counter,txBytes:counter,
     observedAt:z.string().datetime().refine(v => Date.parse(v)<=Date.now()+60000)})).max(10000);
   const report = z.union([
-    ids.transform(applied => ({applied,egressIps:[] as string[],appliedEgress:{} as Record<string,string>,problem:undefined,connectionVersion:0,connectedAccounts:{} as Record<string,number>,statsVersion:0,moreUsage:false,usage:[] as z.infer<typeof samples>})),
+    ids.transform(applied => ({applied,egressIps:[] as string[],appliedEgress:{} as Record<string,string>,problem:undefined,connectionVersion:0,connectedGrants:undefined,connectedAccounts:{} as Record<string,number>,statsVersion:0,moreUsage:false,usage:[] as z.infer<typeof samples>})),
     z.object({applied:ids,egressIps:z.array(egress).max(4096),
       connectionVersion:z.union([z.literal(0),z.literal(1)]).default(0),
+      connectedGrants:z.record(z.string().uuid(),z.number().int().min(0).max(1000)).optional(),
       connectedAccounts:z.record(z.string().uuid(),z.number().int().min(0).max(1000)).default({}),
       statsVersion:z.union([z.literal(0),z.literal(1)]).default(0),usage:samples.default([]),moreUsage:z.boolean().default(false),
       appliedEgress:z.record(z.string().uuid(),egress).default({}),problem:z.enum(["core","routing","credentials","configuration","statistics"]).optional()})
@@ -55,6 +56,17 @@ export async function POST(request: Request) {
         proxy_connections=coalesce(($2::jsonb->>account_id::text)::int,0)
         WHERE router_id=$1 AND account_id=ANY($3::uuid[])`,
         [agent.router_id,JSON.stringify(report.data.problem==="core"?{}:report.data.connectedAccounts),[...new Set(owners.values())]]);
+    }
+    // An older companion knows the account total only. Never attribute that
+    // total to every configured protocol. Each new report replaces the snapshot.
+    const perGrant=report.data.connectionVersion===1 && report.data.problem!=="core"
+      ? report.data.connectedGrants : undefined;
+    if (owners.size) {
+      await db.query(`UPDATE vpn_grants SET
+          active_connections=CASE WHEN $2::jsonb IS NULL THEN NULL ELSE coalesce(($2::jsonb->>id::text)::int,0) END,
+          connections_observed_at=CASE WHEN $2::jsonb IS NOT NULL THEN now() END
+        WHERE router_id=$1 AND id=ANY($3::uuid[]) AND protocol IN ('vless','vmess')`,
+        [agent.router_id,perGrant ? JSON.stringify(perGrant) : null,[...owners.keys()]]);
     }
     const rows = await db.query(`SELECT g.id,g.request_id,g.protocol,g.secret_encrypted,p.blocked_reason,p.expires_at,p.quota_limit_bytes,
       CASE WHEN c.connection_limit IS NOT NULL THEN greatest(0,c.connection_limit-c.wireguard_connections-

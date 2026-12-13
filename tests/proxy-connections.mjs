@@ -47,6 +47,50 @@ test("a credential cannot map to two owners or two capacities", ()=>{
   assert.throws(()=>validateGrants([{...grant,accountId:null}],[]));
 });
 
+test("presence reports each grant once per slot, without addresses, UUIDs or stream counts", ()=>{
+  const sessions = accountConnections();
+  const second = {...grant,id:randomUUID(),uuid:randomUUID()};
+  const otherPrefix = Buffer.from("00"+second.uuid.replaceAll("-",""),"hex");
+  sessions.apply([grant,second]);
+  const a = sessions.admit("vless",prefix,"192.0.2.1",()=>{});
+  const b = sessions.admit("vless",prefix,"192.0.2.1",()=>{});
+  const c = sessions.admit("vless",otherPrefix,"192.0.2.1",()=>{});
+  const snapshot = {connectionVersion:1, connectedAccounts:{[grant.accountId]:1}, connectedGrants:{[grant.id]:1,[second.id]:1}};
+  assert.deepEqual(sessions.report(),snapshot);
+  a.release();
+  assert.deepEqual(sessions.report(),snapshot);
+  b.release();
+  assert.deepEqual(sessions.report(),{...snapshot,connectedGrants:{[second.id]:1}});
+  c.release();
+  assert.deepEqual(sessions.report(),{connectionVersion:1,connectedAccounts:{},connectedGrants:{}});
+});
+
+test("grant removal, credential replacement and late socket events cannot retain stale presence", ()=>{
+  const sessions = accountConnections();
+  const first = {...grant,connectionLimit:2};
+  const second = {...first,id:randomUUID(),uuid:randomUUID()};
+  const secondPrefix = Buffer.from("00"+second.uuid.replaceAll("-",""),"hex");
+  sessions.apply([first,second]);
+  let closed=0;
+  const old = sessions.admit("vless",prefix,"192.0.2.1",()=>closed++);
+  sessions.admit("vless",prefix,"192.0.2.2",()=>closed++);
+  sessions.admit("vless",secondPrefix,"192.0.2.1",()=>closed++);
+  assert.deepEqual(sessions.report().connectedGrants,{[first.id]:2,[second.id]:1});
+  sessions.apply([second]);
+  assert.equal(closed,2);
+  assert.deepEqual(sessions.report().connectedGrants,{[second.id]:1});
+  sessions.apply([{...second,uuid:randomUUID()}]);
+  assert.equal(closed,3);
+  assert.deepEqual(sessions.report().connectedGrants,{});
+  sessions.apply([first]);
+  sessions.admit("vless",prefix,"192.0.2.1",()=>closed++);
+  old.release();
+  assert.deepEqual(sessions.report().connectedGrants,{[first.id]:1});
+  sessions.apply([{...first,expiresAt:"2000-01-01T00:00:00Z"}]);
+  assert.equal(closed,4);
+  assert.deepEqual(sessions.report().connectedGrants,{});
+});
+
 test("reserve before asynchronous admission and release pending duplicate sockets on revocation", async ()=>{
   const calls = [];
   const sessions = accountConnections(async (grantId, count, signal)=>{
@@ -60,10 +104,12 @@ test("reserve before asynchronous admission and release pending duplicate socket
   assert.equal(sessions.admit("vless",prefix,"192.0.2.2",()=>{}),undefined);
   assert.deepEqual(calls,[{grantId:grant.id,count:1}]);
   assert.deepEqual(sessions.report().connectedAccounts,{});
+  assert.deepEqual(sessions.report().connectedGrants,{});
   a.release();
   sessions.apply([]);
   assert.equal(await b.admission,false);
   assert.deepEqual(sessions.report().connectedAccounts,{});
+  assert.deepEqual(sessions.report().connectedGrants,{});
 });
 
 test("fail closed for invalid identities and absent approval", async ()=>{
@@ -73,6 +119,7 @@ test("fail closed for invalid identities and absent approval", async ()=>{
   assert.equal(sessions.admit("vless",Buffer.alloc(17),"192.0.2.1",()=>{}),undefined);
   const a = sessions.admit("vless",prefix,"192.0.2.1",()=>{});
   assert.equal(await a.admission,false);
+  assert.deepEqual(sessions.report().connectedGrants,{});
   a.release();
   assert.deepEqual(sessions.report().connectedAccounts,{});
 });

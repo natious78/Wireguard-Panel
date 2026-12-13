@@ -189,6 +189,10 @@ Before an edit, enable/disable, regeneration, or deletion, the application fetch
 
 ## Presence and handshake status
 
+Open **Dashboard → Users** to see who is online and which protocols they are using. The card counts each subscriber once per router, even with multiple devices. Select **All users** to include offline and blocked accounts. Search by name or router, filter by active protocol, or select a user to open their account. The dashboard refreshes every 30 seconds while visible.
+
+WireGuard uses the configured handshake window. L2TP, SSTP and OpenVPN use verified RouterOS sessions. VLESS and VMess use active connections reported by the Xray companion. Update both the panel and companion for per-protocol reporting. Missing or stale observations show **Unknown**, or **Partial data** alongside confirmed connections. An account with a configured protocol only shows its badge while that protocol is active.
+
 Peer presence comes from RouterOS `last-handshake`, never from RX/TX traffic. RouterOS v7 commonly returns an elapsed duration such as `22s`, `1m56s`, `10h4m29s`, or `2d22h7m7s`; the application parses that duration relative to the statistics poll time. Missing handshakes are shown as **Never Connected**, and an unrecognized value is retained as raw diagnostics without producing `Invalid Date`, `NaN`, or a false `Online` state.
 
 The default thresholds are 180 seconds for **Online** and 900 seconds for **Recently Active**. Change them under **Settings**. Every peer retains its last successful handshake, last statistics poll, and last time it was considered online. A failed router poll marks affected peers **Router Unreachable** because their current state is unknown; it does not falsely mark all of them offline.

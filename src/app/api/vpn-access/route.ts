@@ -30,7 +30,7 @@ export async function POST(req: NextRequest) {
         await db.query(`INSERT INTO vpn_agents(router_id,public_host,token_hash) VALUES($1,$2,$3)
           ON CONFLICT(router_id) DO UPDATE SET public_host=excluded.public_host,token_hash=excluded.token_hash,
           last_seen_at=NULL,last_problem=NULL,connection_version=0`,[routerId,host,hashToken(token)]);
-        await db.query("UPDATE vpn_grants SET state='pending' WHERE router_id=$1 AND protocol IN ('vless','vmess') AND state='active'", [routerId]);
+        await db.query("UPDATE vpn_grants SET state=CASE WHEN state='active' THEN 'pending' ELSE state END, active_connections=NULL, connections_observed_at=NULL WHERE router_id=$1 AND protocol IN ('vless','vmess')", [routerId]);
       });
       result = {token};
     } else if (action === "create") {

@@ -1,0 +1,77 @@
+.presence-card {position:relative}
+.presence-card .button::after {content:"";position:absolute;inset:0;border-radius:var(--radius)}
+.presence-card .button:active {transform:none}
+.presence-card:hover {border-color:var(--primary)}
+.presence-summary {display:flex;align-items:baseline;gap:4px 8px;flex-wrap:wrap;padding:16px 17px 12px;color:var(--muted);font-size:14px}
+.presence-summary strong {color:var(--text);font-size:32px;line-height:1.2;font-variant-numeric:tabular-nums;letter-spacing:-.03em}
+.presence-summary .presence-unknown {margin-left:auto;font-size:12px}
+.presence-preview {list-style:none;padding:0 17px 8px;margin:0}
+.presence-preview li {display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px 12px;min-height:45px;padding:8px 0;border-top:1px solid var(--border)}
+.presence-name,.presence-results td a {display:flex;align-items:center;gap:9px;font-size:14px;font-weight:600;overflow-wrap:anywhere;min-width:0}
+.presence-dot {width:8px;height:8px;background:var(--success);border-radius:50%;flex:none}
+.presence-tags {display:flex;align-items:center;gap:5px;flex-wrap:wrap;min-width:0}
+.presence-tags>span {font-size:12px;font-weight:650;line-height:1.5;padding:3px 8px;border-radius:6px;color:var(--primary-hover);background:var(--primary-soft)}
+.presence-more {margin:0;padding:0 17px 16px;font-size:13px;font-weight:600;color:var(--primary)}
+.presence-status {color:var(--muted)}
+.presence-status.is-unknown,.presence-unknown,.presence-tags small {color:var(--warning)}
+.presence-status.is-expired,.presence-status.is-quota {color:var(--danger)}
+
+body:has(.presence-dialog[open]) {overflow:hidden}
+.presence-dialog {width:min(770px,calc(100% - 32px));max-width:100%;margin:auto;padding:0;overflow:hidden;color:var(--text);background:var(--surface);border:1px solid var(--border);border-radius:16px;box-shadow:0 24px 80px #0005}
+.presence-dialog::backdrop {background:rgb(2 8 15 / .62);backdrop-filter:blur(4px)}
+.presence-sheet {display:flex;flex-direction:column;max-height:calc(100dvh - 48px)}
+.presence-sheet .dialog-header {align-items:center}
+.presence-controls {display:grid;grid-template-columns:auto 1fr 146px;align-items:center;gap:12px;padding:14px 20px;font-size:14px}
+.presence-controls [role=group] {display:flex;gap:2px;border-radius:10px;background:var(--surface-2);padding:3px}
+.presence-controls button,.presence-results th button {min-height:44px;background:transparent;border:0;color:var(--muted);font-weight:650}
+.presence-controls button {flex:1 0 auto;padding:6px 12px;font-size:13px;border-radius:7px}
+.presence-controls button:hover,.presence-results th button:hover {color:var(--text)}
+.presence-controls button[aria-pressed=true] {background:var(--surface);color:var(--primary-hover);box-shadow:0 1px 3px #0002}
+.presence-search {position:relative;min-width:0}
+.presence-search svg {position:absolute;left:11px;top:50%;transform:translateY(-50%);width:17px;color:var(--muted)}
+.presence-search input {padding-left:36px}
+.presence-results {overflow:auto;overscroll-behavior:contain;min-height:0}
+.presence-results table {min-width:0;table-layout:fixed;border-collapse:separate;border-spacing:0}
+.presence-results th,.presence-results td {padding:0 12px;font-size:14px;overflow-wrap:anywhere}
+.presence-results th {position:sticky;top:0;z-index:1;letter-spacing:normal;text-transform:none;text-align:left}
+.presence-results tr>:first-child {padding-left:20px}
+.presence-results tr>:nth-child(2) {width:25%;color:var(--muted)}
+.presence-results tr>:last-child {width:41%;padding-right:20px}
+.presence-results th button {display:flex;gap:7px;align-items:center;font-size:13px;padding:0}
+.presence-results th svg,.presence-protocols svg {width:15px;height:15px;flex:none}
+.presence-results th[aria-sort=ascending] svg,.presence-results th[aria-sort=descending] svg {color:var(--primary)}
+.presence-results tbody tr {position:relative}
+.presence-results td a {min-height:53px;padding:8px 0}
+.presence-results td a::after {content:"";position:absolute;inset:0}
+.presence-results tr:hover td a,.presence-results tr:focus-within td a {color:var(--primary)}
+.presence-protocols {display:flex;justify-content:space-between;align-items:center;gap:6px;padding:8px 0}
+.presence-protocols svg {color:var(--muted)}
+.presence-sheet footer {display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px;padding:13px 20px;border-top:1px solid var(--border);color:var(--muted);font-size:12px}
+@media(max-width:720px) {
+  .presence-controls {grid-template-columns:minmax(0,1fr) 138px;gap:8px}
+  .presence-controls [role=group] {grid-column:1/-1}
+}
+@media(max-width:560px) {
+  .presence-dialog {width:100%;max-height:96dvh;margin:auto 0 0;border-radius:16px 16px 0 0}
+  .presence-sheet {max-height:calc(96dvh - 2px)}
+  .presence-sheet .dialog-header,.presence-controls,.presence-sheet footer {padding:12px 14px}
+  .presence-controls {grid-template-columns:minmax(0,1fr) 125px}
+  .presence-controls .field {text-overflow:ellipsis}
+  .presence-controls select.field {padding:8px}
+  .presence-results table,.presence-results tbody,.presence-results thead {display:block}
+  .presence-results thead {position:sticky;top:0;z-index:1;background:var(--surface-2)}
+  .presence-results thead tr {display:flex;justify-content:space-between;padding:0 14px}
+  .presence-results tbody tr {display:grid;grid-template-columns:minmax(0,1fr) minmax(0,45%);align-items:center;gap:1px 8px;padding:12px 14px;border-top:1px solid var(--border)}
+  .presence-results tr>:nth-child(n) {width:auto;padding:0;border:none}
+  .presence-results th button {font-size:12px;gap:3px}
+  .presence-results td a,.presence-protocols {min-height:0;padding:0}
+  .presence-results td:nth-child(2) {font-size:12px}
+  .presence-results td:last-child {grid-column:2;grid-row:1/3}
+  .presence-protocols {justify-content:flex-end}
+  .presence-protocols .presence-tags {justify-content:flex-end}
+  .presence-sheet footer {padding-bottom:max(12px,env(safe-area-inset-bottom))}
+}
+@media(max-height:500px) {
+  .presence-sheet {overflow:auto}
+  .presence-results {overflow:visible}
+}

@@ -22,7 +22,7 @@ const grants = ["vless", "vmess", "vless"].map((protocol,i) => ({
   egressIp:aliasIps[i === 2 ? 1 : 0]
 }));
 let desired = grants, acknowledged = null, panelUnavailable = false;
-let connected = {}, reports = 0, admissionCapacity = 0;
+let connected = {}, connectedGrants = {}, reports = 0, admissionCapacity = 0;
 const admissions = [];
 const samples = new Map();
 const server = createServer(async (req, res) => {
@@ -43,6 +43,12 @@ const server = createServer(async (req, res) => {
   }
   assert.equal(report.connectionVersion,1);
   connected = report.connectedAccounts;
+  connectedGrants = report.connectedGrants;
+  for (const [id,count] of Object.entries(connectedGrants)) {
+    const grant = grants.find(g=>g.id === id);
+    assert.ok(grant && report.applied.includes(id), "only applied grant IDs enter presence reports");
+    assert.ok(Number.isInteger(count) && count>0 && count<=connected[grant.accountId]);
+  }
   for (const [id,count] of Object.entries(connected)) {
     assert.ok([accountA,accountB].includes(id) && Number.isInteger(count) && count>0);
   }
@@ -188,14 +194,17 @@ async function exerciseLimits() {
   const vmess = await hold(1);
   const independent = await hold(2);
   await waitFor(()=>connected[accountA]===2 && connected[accountB]===1, "protocol/IP counts per account");
+  assert.deepEqual(connectedGrants, Object.fromEntries(grants.map(g=>[g.id,1])), "one entry per live service");
   await denied(3);
   await configure(1);
   await waitFor(()=>vmess.closed && connected[accountA]===1, "newest slot closed on limit reduction");
+  assert.deepEqual(connectedGrants,{[grants[0].id]:1,[grants[2].id]:1}, "VMess presence is removed independently");
   assert.ok(!first.closed && !duplicate.closed && !independent.closed);
   first.stop();
   await denied(1);
   duplicate.stop();
   await waitFor(()=>!connected[accountA], "slot freed only after both source streams closed");
+  assert.deepEqual(connectedGrants,{[grants[2].id]:1}, "last VLESS socket removes its grant");
   const secondSource = await hold(3);
   await denied(0);
   await configure(0);
@@ -214,11 +223,15 @@ async function exerciseLimits() {
   assert.ok(admissions.slice(1).length && admissions.slice(1).every(item=>item.grantId===grants[1].id && item.count===2));
   assert.ok(!a.closed && !b.closed);
   await waitFor(()=>connected[accountA]===1,"denied slots excluded from counts");
+  assert.equal(connectedGrants[grants[0].id],1);
+  assert.equal(connectedGrants[grants[1].id],undefined,"denied VMess is absent");
   admissionCapacity=2;
   const c = await hold(1);
   await waitFor(()=>connected[accountA]===2,"previously denied slot released");
+  assert.deepEqual(connectedGrants,{[grants[0].id]:1,[grants[1].id]:1});
   desired = [];
   await waitFor(()=>a.closed && b.closed && c.closed && !connected[accountA], "revocation closes mixed sessions");
+  assert.deepEqual(connectedGrants,{}, "revocation clears all grant presence");
   console.log("Mixed-service admission, denial, retry and revocation verified.");
 }
 try {

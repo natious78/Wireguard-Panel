@@ -22,22 +22,30 @@ export function planPppConnections(
   const active:Session[] = [];
   let count = 0;
   let error:string|null = null;
-  const seen = new Set<string>();
+  const seen = new Map<string,string>();
+  const byGrant = new Map<string,number|null>();
   for (const grant of grants) {
-    const matches = sessions.filter(row=>row.name===grant.login && row.service===grant.protocol);
+    const login = sessions.filter(row=>row.name===grant.login);
+    const matches = login.filter(row=>row.service===grant.protocol);
+    // A login under another service cannot establish this grant's presence.
+    // Preserve independently verified siblings when one identity is uncertain.
+    byGrant.set(grant.id,login.length===matches.length ? matches.length : null);
     if (!matches.length) continue;
     count += matches.length;
     try {
-      if (!ownedSecret(grant,secrets)) { error=ownershipMessage; continue; }
-    } catch { error=ownershipMessage; continue; }
+      if (!ownedSecret(grant,secrets)) { byGrant.set(grant.id,null); error=ownershipMessage; continue; }
+    } catch { byGrant.set(grant.id,null); error=ownershipMessage; continue; }
     for (const row of matches) {
       const age = parseRouterDurationSeconds(row.uptime);
-      if (!row[".id"] || seen.has(row[".id"]) || rosBoolean(row.radius) || row.radius==="1" ||
+      const previousOwner = seen.get(row[".id"]);
+      if (!row[".id"] || previousOwner || rosBoolean(row.radius) || row.radius==="1" ||
           !row["session-id"] || age===null || !Number.isFinite(age)) {
+        byGrant.set(grant.id,null);
+        if (previousOwner) byGrant.set(previousOwner,null);
         error=ownershipMessage;
         continue;
       }
-      seen.add(row[".id"]);
+      seen.set(row[".id"],grant.id);
       active.push({grant,row,age});
     }
   }
@@ -57,7 +65,7 @@ export function planPppConnections(
       for (const grant of grants) if (!online.has(grant.id)) held.add(grant.id);
     }
   }
-  return {count,error,rejected,held};
+  return {count,error,rejected,held,byGrant};
 }
 
 const grantRows = `SELECT g.id,g.login,g.profile,g.protocol,g.created_at,g.router_id,g.request_id,g.state,g.connection_held,
@@ -122,8 +130,10 @@ async function pollRouter(router:RouterRow) {
       observedAt = new Date();
     }
     const counts:number[] = [], problems:(string|null)[] = [];
+    const presence = new Map<string,number|null>();
     for (const [id,group] of groups) {
       const plan = planPppConnections(group,group[0],secrets,sessions);
+      for (const [grantId,count] of plan.byGrant) presence.set(grantId,count);
       if (!plan.error) {
         for (const grant of group) {
           if (grant.state!=="active") continue;
@@ -144,10 +154,18 @@ async function pollRouter(router:RouterRow) {
       counts.push(plan.count);
       problems.push(error);
     }
-    await query(`UPDATE vpn_account_policies a SET ppp_connections=s.n,ppp_observed_at=$2,ppp_connection_error=s.problem
-      FROM unnest($3::uuid[],$4::integer[],$5::text[]) s(id,n,problem)
-      WHERE a.router_id=$1 AND a.account_id=s.id AND (a.ppp_observed_at IS NULL OR a.ppp_observed_at<=$2)`,
-      [router.id,observedAt,[...groups.keys()],counts,problems]);
+    // Publish the final post-disconnect snapshot and the account totals together.
+    await withTransaction(async db=>{
+      await db.query(`UPDATE vpn_grants g SET active_connections=s.n,connections_observed_at=$2
+        FROM unnest($3::uuid[],$4::integer[]) s(id,n)
+        WHERE g.router_id=$1 AND g.id=s.id AND g.protocol IN ${ppp}
+          AND (g.connections_observed_at IS NULL OR g.connections_observed_at<=$2)`,
+        [router.id,observedAt,[...presence.keys()],[...presence.values()]]);
+      await db.query(`UPDATE vpn_account_policies a SET ppp_connections=s.n,ppp_observed_at=$2,ppp_connection_error=s.problem
+        FROM unnest($3::uuid[],$4::integer[],$5::text[]) s(id,n,problem)
+        WHERE a.router_id=$1 AND a.account_id=s.id AND (a.ppp_observed_at IS NULL OR a.ppp_observed_at<=$2)`,
+        [router.id,observedAt,[...groups.keys()],counts,problems]);
+    });
   } finally { await client.close(); }
   return {disconnected,failed:failed.size>0};
 }
@@ -170,10 +188,15 @@ export async function pollPppConnections(routerId?:string) {
     } catch {
       failed++;
       // A missed poll is unknown, never evidence of a free connection.
-      await query(`UPDATE vpn_account_policies a SET ppp_connection_error=$2 WHERE a.router_id=$1
-        AND (a.ppp_observed_at IS NULL OR a.ppp_observed_at<=$3) AND EXISTS
-        (SELECT 1 FROM vpn_grants g WHERE g.router_id=a.router_id AND g.request_id=a.account_id AND g.protocol IN ${ppp})`,
-        [router.id,unavailable,start]);
+      await withTransaction(async db=>{
+        await db.query(`UPDATE vpn_grants SET active_connections=NULL,connections_observed_at=$2
+          WHERE router_id=$1 AND protocol IN ${ppp} AND (connections_observed_at IS NULL OR connections_observed_at<=$2)`,
+          [router.id,start]);
+        await db.query(`UPDATE vpn_account_policies a SET ppp_connection_error=$2 WHERE a.router_id=$1
+          AND (a.ppp_observed_at IS NULL OR a.ppp_observed_at<=$3) AND EXISTS
+          (SELECT 1 FROM vpn_grants g WHERE g.router_id=a.router_id AND g.request_id=a.account_id AND g.protocol IN ${ppp})`,
+          [router.id,unavailable,start]);
+      });
     }
   }
   return {routers:routers.length,disconnected,failed};
