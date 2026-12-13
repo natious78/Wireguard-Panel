@@ -1,5 +1,6 @@
 import { Activity, CalendarClock, CirclePause, Gauge, Plus, Search, UsersRound } from "lucide-react";
 import {UserPresenceCard} from "@/components/user-presence-card";
+import {attentionList, labels} from "@/components/user-presence-filters";
 import {presenceWindows,userPresence,wireGuardStatusSql} from "@/server/user-presence";
 import { AccountMetrics } from "@/components/account-metrics";
 import { AccountRefresh } from "@/components/account-refresh";
@@ -20,22 +21,16 @@ export const metadata = { title: "Dashboard" };
 
 export default async function DashboardPage() {
   const windows = await presenceWindows();
-  const [countsResult, routersResult, proxies, totals, watchlist, session, users] = await Promise.all([
+  const [countsResult, routersResult, proxies, totals, session, users] = await Promise.all([
     query<Counts>(`SELECT
       (SELECT count(*) FROM routers)::text routers,(SELECT count(*) FROM routers WHERE connection_status='connected')::text connected,
       (SELECT count(*) FROM wireguard_interfaces)::text interfaces`),
     query<RouterCard>(`SELECT r.id,r.name,r.management_ip,r.connection_status,r.stats_poll_status,r.routeros_version,r.identity,r.last_synced_at,r.last_stats_success_at,
       count(DISTINCT i.id)::text interfaces,count(DISTINCT p.id)::text peers,count(DISTINCT p.id) FILTER(WHERE (${wireGuardStatusSql})='online')::text online
       FROM routers r LEFT JOIN wireguard_interfaces i ON i.router_id=r.id LEFT JOIN peers p ON p.router_id=r.id GROUP BY r.id ORDER BY r.name`, windows),
-    unavailableProxies(),accountTotals(),
-    query<{id:string;router_id:string;name:string;router:string;expires_at:Date|null;reason:string}>(`SELECT a.id,a.router_id,a.name,r.name router,s.expires_at,
-      CASE WHEN s.blocked_reason='expired' THEN 'Expired' WHEN s.blocked_reason='quota' THEN 'Quota reached'
-      WHEN s.expires_at BETWEEN now() AND now()+interval '7 days' THEN 'Expiring soon' ELSE 'Near quota' END reason
-      FROM vpn_accounts a JOIN vpn_account_policy_status s ON s.account_id=a.id AND s.router_id=a.router_id JOIN routers r ON r.id=a.router_id
-      WHERE s.blocked_reason IS NOT NULL OR s.expires_at BETWEEN now() AND now()+interval '7 days' OR
-      (s.quota_limit_bytes IS NOT NULL AND (s.period_rx_bytes::numeric+s.period_tx_bytes)*100>=s.quota_limit_bytes::numeric*80)
-      ORDER BY (s.blocked_reason IS NOT NULL) DESC,s.expires_at ASC NULLS LAST,lower(a.name),a.router_id,a.id LIMIT 6`),requireUser("peer:view"),userPresence(windows),
+    unavailableProxies(),accountTotals(),requireUser("peer:view"),userPresence(windows),
   ]);
+  const watchlist = attentionList(users);
   const c = countsResult.rows[0];
   const disconnected = Number(c.routers) - Number(c.connected);
 
@@ -51,8 +46,13 @@ export default async function DashboardPage() {
     <div className="dashboard-focus">
       <section className="card account-watch"><div className="card-header"><h2>Accounts needing attention</h2><Link className="button button-small" href="/vpn-access">All accounts</Link></div>
         <form action="/vpn-access" className="dashboard-search"><Search aria-hidden/><label className="acct-sr" htmlFor="dashboard-search">Search subscriber accounts</label><input id="dashboard-search" type="search" name="q" placeholder="Find an account" maxLength={200}/><button type="submit" className="button button-small">Search</button></form>
-        {watchlist.rows.length ? <ul className="watch-list">{watchlist.rows.map(a=><li key={a.router_id+a.id}><div><Link className="account-name" href={accountUrl(a.router_id,a.id)}>{a.name}</Link><small>{a.router}</small></div>
-        <div><span className={a.reason==="Expired"||a.reason==="Quota reached"?"text-danger":"text-warning"}>{a.reason}</span>{a.reason==="Expiring soon"&&<small><AccountDate date={a.expires_at}/></small>}</div></li>)}</ul>:
+        {watchlist.length ? <ul className="watch-list">{watchlist.map(({user,reason,blocked})=>
+          <li key={user.routerId+user.id}>
+            <div><Link className="account-name" href={accountUrl(user.routerId,user.id)}>{user.name}</Link><small>{user.router}</small></div>
+            <div><span className={blocked?"text-danger":"text-warning"}>{labels[reason]}</span>
+              {reason==="expiring"&&user.expiresAt&&<small><AccountDate date={new Date(user.expiresAt)}/></small>}
+            </div>
+          </li>)}</ul>:
         <div className="quiet-state"><Gauge aria-hidden/><p>No accounts are near quota, expiring soon, or blocked.</p></div>}
       </section>
       {session.user&&<UserPresenceCard users={users}/>}

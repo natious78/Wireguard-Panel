@@ -1,5 +1,5 @@
 import {describe,expect,it} from "vitest";
-import {labels,matchesFilter,userCounts,type UserFilter} from "@/components/user-presence-filters";
+import {attentionList,labels,matchesFilter,userCounts,type UserFilter} from "@/components/user-presence-filters";
 import type {UserPresence} from "@/server/user-presence";
 
 const idle:UserPresence={
@@ -30,5 +30,22 @@ describe("dashboard user filters",()=>{
 
   it("keeps all summary counts valid for an empty dashboard",()=>{
     expect(Object.values(userCounts([])).every(n=>n===0)).toBe(true);
+  });
+
+  it("shows six priority accounts with one reason each, including the earliest expiries",()=>{
+    const users:UserPresence[]=[
+      {...idle,name:"B",nearQuota:true},
+      {...idle,name:"C",nearQuota:true},
+      {...idle,name:"A",nearQuota:true},
+      {...idle,name:"Soon",expiresAt:"2026-07-14T01:00:00Z",expiringSoon:true,nearQuota:true},
+      {...idle,name:"First",expiresAt:"2026-07-13T23:59:00Z",expiringSoon:true},
+      {...idle,name:"Exhausted",status:"quota"},
+      {...idle,name:"Past",status:"expired",expiresAt:"2026-07-12T00:00:00Z"}
+    ];
+    expect(attentionList(users).map(({user,reason})=>[user.name,reason])).toEqual([
+      ["Past","expired"],["Exhausted","quota"],["First","expiring"],["Soon","expiring"],
+      ["A","near"],["B","near"]
+    ]);
+    expect(userCounts(users).near).toBe(4);
   });
 });

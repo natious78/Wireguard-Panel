@@ -4,6 +4,7 @@ import { query } from "@/lib/db";
 import type { AccessProtocol } from "@/lib/vpn-protocols";
 import { getStatusThresholds } from "@/server/settings";
 import { userPresence } from "@/server/user-presence";
+import { attentionList } from "@/components/user-presence-filters";
 
 type Router = {id:string; name:string; interfaceId:string};
 
@@ -127,6 +128,18 @@ describe.skipIf(process.env.VPN_INTEGRATION!=="true")("dashboard user presence o
     expect(rows.find(u=>u.id===exhausted)).toMatchObject({status:"quota",expiringSoon:false,nearQuota:false,quotaPercent:100});
     expect(rows.find(u=>u.id===expired)).toMatchObject({status:"expired",activity:null,expiringSoon:false,nearQuota:false});
     expect(rows.find(u=>u.id===proxy)).toMatchObject({status:"offline",expiringSoon:true,nearQuota:true,quotaPercent:82.4});
+  });
+
+  it("keeps bypassed and pending rollover quotas out of the near-quota watchlist",async()=>{
+    const r=await router(),bypassed=await key(r,"Bypassed"),rollover=await key(r,"Rollover");
+    await query(`UPDATE vpn_account_policies SET quota_limit_bytes=1000,period_rx_bytes=1100,
+      quota_bypass_until=CASE WHEN account_id=$1 THEN now()+interval '1 hour' END,
+      quota_period_ends_at=CASE WHEN account_id=$2 THEN now()-interval '1 minute' END
+      WHERE router_id=$3`,[bypassed,rollover,r.id]);
+    const rows=await snapshot();
+    expect(rows).toHaveLength(2);
+    for (const row of rows) expect(row).toMatchObject({status:"online",quotaPercent:110,nearQuota:false});
+    expect(attentionList(rows)).toEqual([]);
   });
 
   it("distinguishes disabled, expired and exhausted subscribers from uncertain or genuinely active WireGuard users",async()=>{

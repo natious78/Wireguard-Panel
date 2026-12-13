@@ -21,6 +21,20 @@ export function matchesFilter(user:UserPresence, filter:UserFilter) {
   return connectionState(user)===filter;
 }
 
+// Show one reason per account, with blocked accounts first. Use the same
+// snapshot as the Users card so a bypassed quota cannot produce a false alert.
+export function attentionList(users:UserPresence[]) {
+  const entries = users.flatMap(user => {
+    const blocked = user.status === "expired" || user.status === "quota";
+    const reason = blocked ? user.status :
+      user.expiringSoon ? "expiring" : user.nearQuota ? "near" : null;
+    return reason ? [{user, reason, blocked} as const] : [];
+  });
+  const expiry = (user:UserPresence) => user.expiresAt ? Date.parse(user.expiresAt) : Number.MAX_SAFE_INTEGER;
+  return entries.sort((a,b) => Number(b.blocked) - Number(a.blocked) ||
+    expiry(a.user) - expiry(b.user) || a.user.name.localeCompare(b.user.name)).slice(0,6);
+}
+
 export function userCounts(users:UserPresence[]) {
   const counts:Record<UserFilter,number> = {
     all:users.length, online:0, recent:0, offline:0, never:0, unreachable:0, unknown:0,
