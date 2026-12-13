@@ -100,6 +100,25 @@ describe.skipIf(process.env.VPN_INTEGRATION!=="true")("dashboard user presence o
     }
   });
 
+  it("shows a synced WireGuard peer awaiting reconciliation only with a fresh, valid handshake",async()=>{
+    const r=await router();
+    const live=await key(r,"Live"),stale=await key(r,"Stale"),invalid=await key(r,"Invalid");
+    const conflict=await key(r,"Conflict"),cleanup=await key(r,"Cleanup"),disabled=await key(r,"Disabled");
+    await query(`UPDATE peers SET lifecycle_status='needs_reconciliation',sync_state='synced',
+      remote_id=id::text,last_synced_at=now() WHERE router_id=$1`,[r.id]);
+    await query("UPDATE peers SET last_statistics_poll_at=now()-interval '1 day' WHERE id=$1",[stale]);
+    await query("UPDATE peers SET last_handshake_parse_valid=false WHERE id=$1",[invalid]);
+    await query("UPDATE peers SET sync_state='conflict',conflict_type='modified_externally' WHERE id=$1",[conflict]);
+    await query("UPDATE peers SET lifecycle_status='pending_cleanup' WHERE id=$1",[cleanup]);
+    await query("UPDATE peers SET disabled=true WHERE id=$1",[disabled]);
+    const rows=await snapshot();
+    expect(rows.find(row=>row.id===live)).toMatchObject({status:"online",protocols:["wireguard"],partial:false});
+    for (const id of [stale,invalid,conflict,cleanup]) {
+      expect(rows.find(row=>row.id===id)).toMatchObject({status:"unknown",protocols:[],partial:false});
+    }
+    expect(rows.find(row=>row.id===disabled)).toMatchObject({status:"disabled",protocols:[],partial:false});
+  });
+
   it("hides previous activity for pending, revoking, policy-blocked or unobserved logins",async()=>{
     const r=await router(),id=randomUUID();
     const login=await grant(r,id,"State transitions","ovpn",1);

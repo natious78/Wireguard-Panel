@@ -14,9 +14,12 @@ export type UserPresence = {
 
 // Shared by dashboard peer totals and subscriber status. Queries use the same
 // aliases (p for peers, r for routers) and the two windows in seconds.
+// A failed management operation can still need review after RouterOS sync has
+// confirmed the peer again. Keep the warning independent of live handshakes.
 export const wireGuardStatusSql = `CASE
   WHEN p.disabled OR p.remote_disabled OR p.expired OR p.quota_reached_at IS NOT NULL THEN 'disabled'
-  WHEN NOT r.enabled OR r.stats_poll_status IS DISTINCT FROM 'reachable' OR p.lifecycle_status<>'active'
+  WHEN NOT r.enabled OR r.stats_poll_status IS DISTINCT FROM 'reachable'
+    OR (p.lifecycle_status<>'active' AND NOT (p.lifecycle_status='needs_reconciliation' AND p.sync_state='synced'))
     OR p.last_statistics_poll_at IS NULL OR p.last_statistics_poll_at<now()-make_interval(secs=>$2)
     OR NOT p.last_handshake_parse_valid OR p.last_handshake_at>now() THEN 'unknown'
   WHEN p.last_handshake_at>=now()-make_interval(secs=>$1) THEN 'online'
