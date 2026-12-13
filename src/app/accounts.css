@@ -75,5 +75,55 @@
   .service-list>div {align-items:flex-start;flex-direction:column}.account-facts>div {flex-wrap:wrap}.directory-pager {flex-wrap:wrap}.account-layout .button {min-height:40px}
 }
 @media(prefers-reduced-motion:reduce){.account-metric {transition:none}}
-.directory-mobile-sort{display:none}.account-peer-link{display:inline-flex;align-items:center;gap:6px}
+.directory-mobile-sort{display:none}
+.account-peer-link {
+  display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap;
+  gap:12px 20px; width:100%; margin-block:16px; padding:14px 17px;
+}
+.account-peer-link h2 {margin:0; font-size:15px; line-height:1.4; letter-spacing:-.01em}
+.account-peer-link .button {min-height:44px; padding:10px 14px; white-space:normal; text-align:center}
+@media(max-width:540px) {
+  .account-peer-link {align-items:stretch; flex-direction:column; padding:16px}
+  .account-peer-link .button {width:100%}
+}
 @media(max-width:700px){.directory-mobile-sort{display:flex;align-items:center;gap:10px;padding:8px 12px}.directory-mobile-sort select{padding:7px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:6px}}
+.account-stepper {display:grid; grid-template-columns:44px minmax(0,1fr) 44px; gap:6px; align-items:center}
+.account-stepper .button {min-height:44px; padding:0}
+.account-stepper input {appearance:textfield; text-align:center; font-variant-numeric:tabular-nums; min-height:44px}
+.account-stepper input::-webkit-inner-spin-button,.account-stepper input::-webkit-outer-spin-button {appearance:none; margin:0}
+.connection-panel {padding:16px 17px}
+.connection-totals {display:flex; align-items:center; gap:18px 32px; flex-wrap:wrap}
+.connection-totals h2 {font-size:15px; margin:0 0 4px; letter-spacing:-.01em}
+.connection-totals strong {font-variant-numeric:tabular-nums; font-size:23px}
+.connection-totals span,.connection-totals dt,.connection-panel details {font-size:13px; font-weight:normal; color:var(--muted)}
+.connection-totals dl {display:flex; margin:0; flex-wrap:wrap; gap:12px 0}
+.connection-totals dl>div {padding:0 24px; border-inline-start:1px solid var(--border)}
+.connection-totals dd {font-size:16px; margin:4px 0 0; font-weight:650; font-variant-numeric:tabular-nums}
+.connection-panel summary {cursor:pointer; padding:12px 0 4px; font-weight:600; width:fit-content}
+.connection-panel p {margin:8px 0 0; line-height:1.55}
+.account-device {display:grid; grid-template-columns:repeat(2,minmax(0,1fr)) auto; align-items:end; gap:12px; border-top:1px solid var(--border); padding-block:16px}
+.account-device .form-group {min-width:0; margin:0}
+.account-notice {margin:0 16px 16px}
+.service-list .actions {flex-wrap:wrap}
+@media(max-width:950px) {
+  .account-device,.policy-editor .form-grid {grid-template-columns:1fr}
+}
+@media(max-width:680px) {
+  .account-layout .button {min-height:44px}
+  .connection-totals {display:grid; gap:12px}
+  .connection-totals dl {display:grid; gap:6px}
+  .connection-totals dl>div {display:flex; align-items:baseline; justify-content:space-between; border:0; padding:0}
+  .connection-panel summary {min-height:44px}
+}
+.peer-hero + #qr-code {margin-top:16px; scroll-margin-top:130px}
+.imported-qr>.button {justify-self:start}
+.peer-hero .handshake-activity,.metric .handshake-activity {min-width:0; overflow-wrap:anywhere}
+.account-detail-grid .card-header {min-height:73px; flex-wrap:wrap}
+@media (max-width:540px) {
+  .imported-qr>.button {width:100%}
+  .account-detail-grid .card-header {min-height:59px}
+}
+@media (max-width:380px) {
+  .account-peer-link .button {font-size:14px; padding-inline:8px}
+  .account-peer-link + .metrics {grid-template-columns:minmax(0,1fr)}
+}

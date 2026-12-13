@@ -21,16 +21,18 @@ export async function POST(request: Request) {
   const samples = z.array(z.object({grantId:z.string().uuid(),epoch:z.string().uuid(),rxBytes:counter,txBytes:counter,
     observedAt:z.string().datetime().refine(v => Date.parse(v)<=Date.now()+60000)})).max(10000);
   const report = z.union([
-    ids.transform(applied => ({applied,egressIps:[] as string[],appliedEgress:{} as Record<string,string>,problem:undefined,statsVersion:0,moreUsage:false,usage:[] as z.infer<typeof samples>})),
+    ids.transform(applied => ({applied,egressIps:[] as string[],appliedEgress:{} as Record<string,string>,problem:undefined,connectionVersion:0,connectedAccounts:{} as Record<string,number>,statsVersion:0,moreUsage:false,usage:[] as z.infer<typeof samples>})),
     z.object({applied:ids,egressIps:z.array(egress).max(4096),
+      connectionVersion:z.union([z.literal(0),z.literal(1)]).default(0),
+      connectedAccounts:z.record(z.string().uuid(),z.number().int().min(0).max(1000)).default({}),
       statsVersion:z.union([z.literal(0),z.literal(1)]).default(0),usage:samples.default([]),moreUsage:z.boolean().default(false),
       appliedEgress:z.record(z.string().uuid(),egress).default({}),problem:z.enum(["core","routing","credentials","configuration","statistics"]).optional()})
   ]).safeParse(await request.json().catch(()=>null));
   if (!report.success) return new Response(null,{status:400});
   return withTransaction(async db => {
     const problem = report.data.problem ? messages[report.data.problem] : null;
-    const agent = (await db.query("UPDATE vpn_agents SET last_seen_at=now(),last_problem=$2,stats_version=$3 WHERE token_hash=$1 RETURNING router_id",
-      [hashToken(token),problem,report.data.statsVersion])).rows[0];
+    const agent = (await db.query("UPDATE vpn_agents SET last_seen_at=now(),last_problem=$2,stats_version=$3,connection_version=$4 WHERE token_hash=$1 RETURNING router_id",
+      [hashToken(token),problem,report.data.statsVersion,report.data.connectionVersion])).rows[0];
     if (!agent) return new Response(null,{status:401});
     const scope = "router_id=$1 AND protocol IN ('vless','vmess')";
     // Lock grants before their ledgers; accept the last measured bytes of a revoking grant before deleting it.
@@ -47,12 +49,25 @@ export async function POST(request: Request) {
     }
     if (measured.size) await db.query(`UPDATE vpn_grants g SET stats_updated_at=GREATEST(g.stats_updated_at,v.stamp)
       FROM unnest($1::uuid[],$2::timestamptz[]) v(id,stamp) WHERE g.id=v.id`,[[...measured.keys()],[...measured.values()]]);
-    const rows = await db.query(`SELECT g.id,g.request_id,g.protocol,g.secret_encrypted,p.blocked_reason,p.expires_at,p.quota_limit_bytes
+    if (report.data.connectionVersion === 1 && owners.size) {
+      // Snapshot, not a delta. Missing accounts have no open proxy connections.
+      await db.query(`UPDATE vpn_account_policies SET proxy_observed_at=now(),
+        proxy_connections=coalesce(($2::jsonb->>account_id::text)::int,0)
+        WHERE router_id=$1 AND account_id=ANY($3::uuid[])`,
+        [agent.router_id,JSON.stringify(report.data.problem==="core"?{}:report.data.connectedAccounts),[...new Set(owners.values())]]);
+    }
+    const rows = await db.query(`SELECT g.id,g.request_id,g.protocol,g.secret_encrypted,p.blocked_reason,p.expires_at,p.quota_limit_bytes,
+      CASE WHEN c.connection_limit IS NOT NULL THEN greatest(0,c.connection_limit-c.wireguard_connections-
+        CASE WHEN kind.has_ppp THEN c.ppp_connections ELSE 0 END) END AS proxy_limit,
+      c.connection_limit IS NOT NULL AND (c.has_keys OR kind.has_ppp) AS mixed
       FROM vpn_grants g JOIN vpn_account_policy_status p ON p.router_id=g.router_id AND p.account_id=g.request_id
+      JOIN vpn_account_connections c ON c.router_id=g.router_id AND c.account_id=g.request_id
+      CROSS JOIN LATERAL (SELECT EXISTS(SELECT 1 FROM vpn_grants x WHERE x.router_id=g.router_id AND x.request_id=g.request_id
+        AND x.protocol IN ('l2tp','sstp','ovpn')) AS has_ppp) kind
       WHERE g.router_id=$1 AND g.protocol IN ('vless','vmess') AND g.state<>'revoking' ORDER BY g.id`,[agent.router_id]);
     const addresses = await getFairEgressAssignments(agent.router_id,
       [...new Set<string>(rows.rows.map(r => r.request_id))], report.data.egressIps, db, report.data.appliedEgress);
-    const desired: {id:string;accountId:string;protocol:string;uuid:string;egressIp:string|null;requiresPolicy:boolean;expiresAt:Date|null}[] = [];
+    const desired: {id:string;accountId:string;protocol:string;uuid:string;egressIp:string|null;requiresPolicy:boolean;connectionLimit?:number|null;checkAdmission?:boolean;expiresAt:Date|null}[] = [];
     const policyBlocked:string[]=[],requiresUpgrade:string[]=[];
     const blocked: string[] = [], unreadable: string[] = [];
     for (const row of rows.rows) {
@@ -64,7 +79,8 @@ export async function POST(request: Request) {
       if (egressIp === null) { blocked.push(row.id); continue; }
       try {
         const uuid = z.string().uuid().parse(decryptSecret(row.secret_encrypted));
-        desired.push({id:row.id,accountId:row.request_id,protocol:row.protocol,uuid,egressIp:egressIp ?? null,expiresAt:row.expires_at,requiresPolicy});
+        desired.push({id:row.id,accountId:row.request_id,protocol:row.protocol,uuid,egressIp:egressIp ?? null,expiresAt:row.expires_at,requiresPolicy,
+          ...(report.data.connectionVersion===1 ? {connectionLimit:row.proxy_limit,checkAdmission:row.mixed} : {})});
       } catch {
         unreadable.push(row.id);
       }

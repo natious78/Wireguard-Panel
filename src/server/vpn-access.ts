@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { applyPppPolicy } from "./ppp-policy";
+import { isIP } from "node:net";
+import { applyPppPolicy, ownedSecret } from "./ppp-policy";
+import { shouldHoldPppLogin } from "./ppp-capacity";
 import { capturePppTail } from "./ppp-usage";
 import { getAccountPolicyState } from "./account-policy";
 import { isPppBandwidthReady } from "./fair-sharing";
@@ -54,10 +56,23 @@ export async function createGrants(input: z.infer<typeof grantInput>) {
     }
     const result: string[] = [];
     for (const protocol of protocols) {
+      // Replaying the original service request after device 1 was revoked
+      // must not create another login alongside the remaining devices.
+      if (isPpp(protocol)) {
+        const existing = (await db.query<Grant>(`SELECT id,state,profile FROM vpn_grants
+          WHERE router_id=$1 AND request_id=$2 AND protocol=$3 ORDER BY device_slot LIMIT 1 FOR UPDATE`,
+          [router.id,input.requestId,protocol])).rows[0];
+        if (existing) {
+          if (existing.profile !== input.profile || existing.state === "revoking")
+            throw new UnavailableServiceError("This service is being revoked or already has a different PPP profile.");
+          result.push(existing.id);
+          continue;
+        }
+      }
       const id = randomUUID();
       const login = protocol + "-" + id.slice(0, 12);
       const row = await db.query<{id:string}>(`INSERT INTO vpn_grants(id,request_id,router_id,name,protocol,login,profile,secret_encrypted)
-        VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(request_id,protocol) DO UPDATE SET request_id=excluded.request_id
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(request_id,protocol,device_slot) DO UPDATE SET request_id=excluded.request_id
         WHERE vpn_grants.router_id=excluded.router_id AND vpn_grants.state<>'revoking'
           AND (vpn_grants.protocol IN ('vless','vmess') OR vpn_grants.profile=excluded.profile)
         RETURNING id`, [id,input.requestId,router.id,input.name,protocol,login,input.profile,encryptSecret(isPpp(protocol) ? opaqueToken(24) : randomUUID())]);
@@ -74,33 +89,88 @@ export async function createGrants(input: z.infer<typeof grantInput>) {
   return {pendingPpp};
 }
 
+export async function addPppDevice(routerId:string, accountId:string, grantId:string, requestId:string) {
+  const router = await getRouter(routerId);
+  if (!router.enabled) throw new UnavailableServiceError("Enable this router before adding a device.");
+  const source = (await query<Grant>(`SELECT id,name,protocol,login,profile FROM vpn_grants
+    WHERE router_id=$1 AND request_id=$2 AND id=$3 AND state<>'revoking'`, [routerId,accountId,grantId])).rows[0];
+  if (!source || !isPpp(source.protocol)) throw new UnavailableServiceError("Select an existing PPP service on this account.");
+  const client = clientForRouter(router);
+  try {
+    const [profiles,secrets] = await Promise.all([client.pppShapingProfiles(),client.listPppSecrets()]);
+    const profile = profiles.find(row => row.name === source.profile);
+    if (!profile || !ownedSecret({...source,protocol:source.protocol},secrets))
+      throw new UnavailableServiceError("Confirm the original PPP login and profile on the router first.");
+    if (isIP(profile["remote-address"] ?? ""))
+      throw new UnavailableServiceError("This PPP profile assigns a fixed address. Use a profile with an address pool for multiple devices.");
+  } finally { await client.close(); }
+
+  const device = await withTransaction(async db => {
+    await db.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", ["vpn-account:" + accountId]);
+    // Lock grants before the policy, in the same order as accounting.
+    const devices = (await db.query<{id:string;device_slot:number;state:string}>(`SELECT id,device_slot,state FROM vpn_grants
+      WHERE router_id=$1 AND request_id=$2 AND protocol=$3 ORDER BY id FOR UPDATE`,[routerId,accountId,source.protocol])).rows;
+    if (!devices.some(g=>g.id===source.id && g.state!=="revoking"))
+      throw new UnavailableServiceError("The original login was revoked. Refresh the account.");
+    const replay = (await db.query<{source_id:string;grant_id:string}>(`SELECT source_id,grant_id FROM vpn_ppp_device_requests
+      WHERE router_id=$1 AND account_id=$2 AND request_id=$3`,[routerId,accountId,requestId])).rows[0];
+    if (replay) {
+      const previous = devices.find(g=>g.id===replay.grant_id && g.state!=="revoking");
+      if (!previous || replay.source_id!==source.id) throw new UnavailableServiceError("This request was already used. Refresh the account.");
+      return {id:previous.id,deviceSlot:previous.device_slot};
+    }
+    const policy = (await db.query<{connection_limit:number|null}>(`SELECT connection_limit FROM vpn_account_policies
+      WHERE router_id=$1 AND account_id=$2 FOR UPDATE`,[routerId,accountId])).rows[0];
+    if (!policy || (policy.connection_limit !== null && devices.length >= policy.connection_limit))
+      throw new UnavailableServiceError("Device limit reached for this service. Increase the connection limit or revoke an unused login.");
+    const slots = new Set(devices.map(g=>g.device_slot));
+    let deviceSlot = 1;
+    while (slots.has(deviceSlot)) deviceSlot++;
+    const id = randomUUID();
+    await db.query(`INSERT INTO vpn_grants(id,request_id,router_id,name,protocol,login,profile,secret_encrypted,device_slot)
+      VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)`,[id,accountId,routerId,source.name,source.protocol,source.protocol+"-"+id.slice(0,12),
+      source.profile,encryptSecret(opaqueToken(24)),deviceSlot]);
+    await db.query(`INSERT INTO vpn_ppp_device_requests(router_id,account_id,request_id,source_id,grant_id)
+      VALUES($1,$2,$3,$4,$5)`,[routerId,accountId,requestId,source.id,id]);
+    return {id,deviceSlot};
+  });
+  const pendingPpp:string[] = [];
+  try { await reconcilePpp(device.id); } catch { pendingPpp.push(device.id); }
+  return {...device,pendingPpp};
+}
+
 export async function reconcilePpp(id: string, telemetryUnavailable=false) {
   await withTransaction(async db => {
-    const g = (await db.query<Grant & {request_id:string;created_at:Date}>("SELECT * FROM vpn_grants WHERE id=$1 FOR UPDATE",[id])).rows[0];
+    const g = (await db.query<Grant & {request_id:string;created_at:Date;missing_usage:boolean}>(`SELECT *,
+      stats_updated_at IS NULL OR stats_updated_at < now() - make_interval(secs=>GREATEST(90,
+        3 * COALESCE((SELECT (value->>'trafficPollSeconds')::int FROM settings WHERE key='performance_policy'),30))) AS missing_usage
+      FROM vpn_grants WHERE id=$1 FOR UPDATE`,[id])).rows[0];
     if (!g || !isPpp(g.protocol)) return;
     const router = (await db.query<RouterRow>("SELECT * FROM routers WHERE id=$1",[g.router_id])).rows[0];
     if (!router.enabled && g.state !== "revoking") throw new Error("Enable this router before provisioning access.");
+    await db.query("SELECT 1 FROM vpn_account_policies WHERE router_id=$1 AND account_id=$2 FOR UPDATE",[g.router_id,g.request_id]);
     const policy = await getAccountPolicyState(db,g.router_id,g.request_id);
     const shapingPending = g.state !== "revoking" &&
       !(await isPppBandwidthReady(g.router_id,g.request_id,g.id,db));
-    const awaitingStats = !!policy.quota_limit_bytes && (telemetryUnavailable ||
-      policy.unmeasured_protocols.includes(g.protocol) || policy.stale_protocols.includes(g.protocol));
+    const awaitingStats = !!policy.quota_limit_bytes && (telemetryUnavailable || g.missing_usage);
     const suspend = !!policy.blocked_reason || shapingPending || awaitingStats;
     const client = clientForRouter(router);
     try {
       const meteredGrant={...g,protocol:g.protocol,accounting_started_at:policy.accounting_started_at};
+      const holdLogin=!suspend && g.state!=="revoking" && await shouldHoldPppLogin(db,meteredGrant,client);
       const result = await applyPppPolicy(client,meteredGrant,()=>decryptSecret(g.secret_encrypted),suspend,g.state === "revoking",
-        (hadActive,lastLogout)=>capturePppTail(db,meteredGrant,client,hadActive,!!policy.quota_limit_bytes,lastLogout));
+        (hadActive,lastLogout)=>capturePppTail(db,meteredGrant,client,hadActive,!!policy.quota_limit_bytes,lastLogout),holdLogin);
       if (g.state === "revoking") {
         await db.query("DELETE FROM vpn_grants WHERE id=$1",[id]);
       } else {
+        const held = holdLogin && result.policyOwned && result.disabled;
         const problem = shapingPending ? "Waiting for RouterOS to verify the persistent PPP binding and any bandwidth limit. Use a single-session PPP profile." :
           awaitingStats ? "Waiting for a successful PPP traffic measurement." :
-          !suspend && result.disabled ? "PPP secret was disabled on the router." : null;
+          !suspend && !held && result.disabled ? "PPP secret was disabled on the router." : null;
         await db.query(`UPDATE vpn_grants SET state=$2,last_error=$3,policy_error=$6,
-          policy_disabled=$4,policy_blocked=$5 WHERE id=$1`,
-          [id,result.disabled ? "pending" : "active",problem,result.policyOwned,!!policy.blocked_reason && result.disabled,
-            awaitingStats && !policy.blocked_reason ? problem : null]);
+          policy_disabled=$4,policy_blocked=$5,connection_held=$7 WHERE id=$1`,
+          [id,result.disabled && !held ? "pending" : "active",problem,result.policyOwned,!!policy.blocked_reason && result.disabled,
+            awaitingStats && !policy.blocked_reason ? problem : null,held]);
       }
     } finally { await client.close(); }
   }).catch(async error => {

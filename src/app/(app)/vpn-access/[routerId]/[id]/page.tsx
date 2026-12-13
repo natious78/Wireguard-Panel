@@ -5,6 +5,8 @@ import {z} from "zod";
 import {query} from "@/lib/db";
 import {can,requireUser} from "@/lib/auth";
 import {formatBytes} from "@/server/status";
+import {getStatusThresholds} from "@/server/settings";
+import {isPpp} from "@/lib/vpn-protocols";
 import {getAccount} from "@/server/account-directory";
 import {getAccountCap} from "@/server/fair-sharing";
 import {periodLabel} from "@/server/quota";
@@ -19,11 +21,34 @@ export default async function AccountPage({params}:{params:Promise<{routerId:str
   const {user}=await requireUser("peer:view"); if(!user)redirect("/login");
   const {routerId,id}=await params;
   if(![routerId,id].every(v=>z.string().uuid().safeParse(v).success))notFound();
-  const [a,effectiveCap,grants,agent]=await Promise.all([getAccount(routerId,id),getAccountCap(routerId,id),
-    query<GrantSummary>(`SELECT id,protocol,state,last_error AS "lastError", policy_blocked AS "policyDisabled" FROM vpn_grants WHERE router_id=$1 AND request_id=$2 ORDER BY protocol`,[routerId,id]),
-    query<AgentSummary>(`SELECT r.id,r.name,a.public_host,a.last_problem,coalesce(a.last_seen_at>now()-interval '90 seconds',false) online FROM routers r LEFT JOIN vpn_agents a ON a.router_id=r.id WHERE r.id=$1 AND r.enabled`,[routerId])]);
+  const [a,effectiveCap,grants,agent,devices,pools,observations,thresholds]=await Promise.all([getAccount(routerId,id),getAccountCap(routerId,id),
+    query<GrantSummary>(`SELECT id,protocol,state,device_slot AS slot,connection_held AS held,last_error AS "lastError", policy_blocked AS "policyDisabled" FROM vpn_grants WHERE router_id=$1 AND request_id=$2 ORDER BY protocol,device_slot`,[routerId,id]),
+    query<AgentSummary>(`SELECT r.id,r.name,a.public_host,a.connection_version,a.last_problem,coalesce(a.last_seen_at>now()-interval '90 seconds',false) online FROM routers r LEFT JOIN vpn_agents a ON a.router_id=r.id WHERE r.id=$1 AND r.enabled`,[routerId]),
+    query<{id:string;name:string;ip:string|null;pool:string|null}>(`SELECT id,name,host(client_ip::inet) ip,pool_id AS pool FROM peers
+      WHERE router_id=$1 AND coalesce(parent_peer_id,id)=$2 ORDER BY parent_peer_id NULLS FIRST,created_at`,[routerId,id]),
+    query<{id:string;name:string}>(`SELECT w.id,w.name||' · '||i.name AS name FROM wireguard_pools w JOIN wireguard_interfaces i ON w.interface_id=i.id
+      WHERE w.router_id=$1 AND w.enabled ORDER BY w.name`,[routerId]),
+    query<{wg:number|null;ppp:number|null;proxy:number|null}>(`SELECT
+      CASE WHEN c.wg_last_poll>now()-make_interval(secs=>greatest(90,3*coalesce((SELECT (value->>'trafficPollSeconds')::int FROM settings WHERE key='performance_policy'),30)))
+        AND NOT EXISTS (SELECT 1 FROM peers p WHERE p.router_id=c.router_id AND coalesce(p.parent_peer_id,p.id)=c.account_id
+          AND (p.last_statistics_poll_at IS NULL OR NOT p.last_handshake_parse_valid)) THEN c.wireguard_connections END wg,
+      CASE WHEN c.ppp_observed_at>now()-interval '30 seconds' AND c.ppp_connection_error IS NULL THEN c.ppp_connections END ppp,
+      CASE WHEN c.proxy_observed_at>now()-interval '30 seconds' THEN c.proxy_connections END proxy
+      FROM vpn_account_connections c WHERE router_id=$1 AND account_id=$2`,[routerId,id]),getStatusThresholds()]);
+
   if(!a)notFound();
-  const initial={quotaLimitBytes:a.quota_limit_bytes,quotaPeriod:a.quota_period,expiresAt:a.expires_at?.toISOString()||null,bandwidthMode:a.bandwidth_mode,downloadLimitBps:a.download_limit_bps,uploadLimitBps:a.upload_limit_bps};
+  const gateway=agent.rows[0];
+  const hasProxy=a.protocols.some(p=>!isPpp(p)),hasPpp=a.protocols.some(isPpp);
+  const oldGateway=hasProxy && gateway?.online && !gateway.connection_version;
+  const snapshot=observations.rows[0];
+  const counts=[
+    ...(a.peer_id?[{name:"WireGuard",count:snapshot?.wg}]:[]),
+    ...(hasPpp?[{name:"PPP",count:snapshot?.ppp}]:[]),
+    ...(hasProxy?[{name:"VLESS / VMess",count:gateway?.online&&!oldGateway?snapshot?.proxy:null}]:[])
+  ];
+  const unknown=counts.some(c=>c.count==null);
+  const used=counts.reduce((sum,c)=>sum+(c.count??0),0);
+  const initial={connectionLimit:a.connection_limit,quotaLimitBytes:a.quota_limit_bytes,quotaPeriod:a.quota_period,expiresAt:a.expires_at?.toISOString()||null,bandwidthMode:a.bandwidth_mode,downloadLimitBps:a.download_limit_bps,uploadLimitBps:a.upload_limit_bps};
   const sampled=!!a.last_usage_poll_at||BigInt(a.lifetime_rx_bytes)+BigInt(a.lifetime_tx_bytes)>0n;
   const missing=a.unmeasured_protocols||[];const stale=a.stale_protocols||[];
   return <div className="account-layout"><Link className="account-back" href="/vpn-access"><ArrowLeft/>Subscriber accounts</Link>
@@ -39,10 +64,26 @@ export default async function AccountPage({params}:{params:Promise<{routerId:str
     </div></section><section className="card"><div className="card-header"><h2>Limits and expiration</h2></div><div className="card-body">
       <dl className="account-facts"><div><dt>Traffic allowance</dt><dd>{a.quota_limit_bytes?formatBytes(a.quota_limit_bytes)+" · "+periodLabel(a.quota_period):"Unlimited"}</dd></div>
       {a.quota_period_ends_at&&<div><dt>Next quota reset</dt><dd><AccountDate date={a.quota_period_ends_at} withTime/></dd></div>}
+      <div><dt>Simultaneous users</dt><dd>{a.connection_limit}</dd></div>
       <div><dt>Account speed limit</dt><dd>{effectiveCap ? rate(effectiveCap.downloadBps)+" ↓ / "+rate(effectiveCap.uploadBps)+" ↑" : "Unlimited"}{a.bandwidth_mode==="default" && " · Inherited"}</dd></div>
       <div><dt>Expiration</dt><dd><AccountDate date={a.expires_at} withTime/></dd></div></dl>
       <AccountPolicyEditor id={id} routerId={routerId} initial={initial} canEdit={can(user,"peer:update")} canReset={can(user,"traffic:reset")}/>
     </div></section></div>
-    <AccountServices id={id} name={a.name} routerId={routerId} peerId={a.peer_id} grants={grants.rows} agent={agent.rows[0]} permissions={{create:can(user,"peer:create"),download:can(user,"peer:download_config"),remove:can(user,"peer:delete")}} blocked={!!a.blocked_reason}/>
+    <section className="card connection-panel" aria-label="Shared connections">
+      <div className="connection-totals">
+        <div><h2>Shared connections</h2><strong>{unknown?"Unknown":used} <span>/ {a.connection_limit} in use</span></strong></div>
+        <dl>{counts.map(c=><div key={c.name}><dt>{c.name}</dt><dd>{c.count??"Unknown"}</dd></div>)}</dl>
+      </div>
+      {oldGateway?<p className="text-warning">Update the proxy companion to enforce the connection limit.</p>:
+        unknown?<p className="text-warning">Waiting for current connection counts.</p>:
+        used>a.connection_limit?<p className="text-warning">Over the limit. Waiting for the router and proxy to reconcile.</p>:null}
+      <details><summary>How connections are counted</summary>
+        <p>All services draw from one limit. Changes can take a polling interval to appear.</p>
+        {a.peer_id&&<p>Each WireGuard device needs a separate key. A handshake holds a slot for {thresholds.onlineSeconds} seconds and takes priority over other services.</p>}
+        {hasPpp&&<p>Each active PPP session counts once. Add a login for each additional device.</p>}
+        {hasProxy&&<p>VLESS and VMess each count one connection per public IP. Devices behind the same NAT using the same protocol can share one slot.</p>}
+      </details>
+    </section>
+    <AccountServices devices={devices.rows} pools={pools.rows} limit={a.connection_limit} id={id} name={a.name} routerId={routerId} peerId={a.peer_id} grants={grants.rows} agent={agent.rows[0]} permissions={{create:can(user,"peer:create"),download:can(user,"peer:download_config"),remove:can(user,"peer:delete")}} blocked={!!a.blocked_reason}/>
   </div>;
 }

@@ -4,7 +4,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { LoaderCircle, Save, X } from "lucide-react";
 import {AccountPolicyFields, emptyPolicy, readPolicy, type PolicyValues} from "./account-policy-fields";
-import { api } from "@/lib/client-api";
+import { api, newRequestId } from "@/lib/client-api";
 
 import { extraProtocols, isPpp, protocolLabels, type AccessProtocol } from "@/lib/vpn-protocols";
 
@@ -75,7 +75,7 @@ export function PeerCreateDialog({ routers, interfaces, pools, profiles, bandwid
         event.preventDefault(); setLoading(true); setError("");
         const form = new FormData(event.currentTarget);
         try {
-          requestId.current ||= crypto.randomUUID ? crypto.randomUUID() : localRequestId();
+          requestId.current ||= newRequestId();
           const policy=account?undefined:readPolicy(form,initialPolicy);
           const result = await api<{peerId?:string;accountId:string}>("/api/vpn-access",{method:"POST",body:JSON.stringify({
             action:"create",requestId:requestId.current,existingAccount:!!account,routerId,name:account?.name ?? form.get("name"),
@@ -158,11 +158,4 @@ function bandwidthLabel(download:string|null|undefined,upload:string|null|undefi
 function Field({ name, label, value = "", placeholder, type = "text", mono = false, optional = false }: { name: string; label: string; value?: string; placeholder?: string; type?: string; mono?: boolean; optional?: boolean }) {
   const id = `peer-${name}`;
   return <div className="form-group"><label className="label" htmlFor={id}>{label}{optional && <span className="hint"> (optional)</span>}</label><input id={id} className={`field ${mono ? "mono" : ""}`} name={name} defaultValue={value} placeholder={placeholder} type={type} required={!optional} /></div>;
-}
-
-function localRequestId() {
-  const bytes=crypto.getRandomValues(new Uint8Array(16));
-  bytes[6]=(bytes[6]&15)|64;bytes[8]=(bytes[8]&63)|128;
-  const hex=Array.from(bytes,b=>b.toString(16).padStart(2,"0")).join("");
-  return [hex.slice(0,8),hex.slice(8,12),hex.slice(12,16),hex.slice(16,20),hex.slice(20)].join("-");
 }

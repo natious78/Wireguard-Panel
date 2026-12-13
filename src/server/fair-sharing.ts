@@ -16,7 +16,8 @@ export const fairSharingSchema = z.object({enabled:z.boolean(), uploadBps:rate, 
   .refine(v => Boolean(v.uploadBps) === Boolean(v.downloadBps), {message:"Provide both link rates or leave both unlimited."});
 type FairConfig = z.infer<typeof fairSharingSchema>;
 type AccountPolicy = {id:string; router_id:string; peer_id:string|null; bandwidth_mode:"default"|"unlimited"|"custom"|null; upload_limit_bps:string|null; download_limit_bps:string|null};
-type Account = AccountPolicy & {name:string; public_key:string|null; lifecycle_status:string|null; client_ip:string|null; interface_name:string|null; quota_limit_bytes:string|null};
+type WireGuardMember = {peer_id:string|null; public_key:string|null; lifecycle_status:string|null; client_ip:string|null; interface_name:string|null};
+type Account = AccountPolicy & WireGuardMember & {name:string; quota_limit_bytes:string|null};
 type BandwidthStatus = {id:string; capped:boolean; metered:boolean; problems:string[]; boundGrants:string[]};
 const policyFields = "a.router_id,v.bandwidth_mode,v.upload_limit_bps,v.download_limit_bps";
 async function accountLimit(account:AccountPolicy, db?:PoolClient, peerPolicy?:EffectiveBandwidthPolicy):Promise<AccountCap|undefined> {
@@ -67,7 +68,7 @@ export async function isPppBandwidthReady(routerId:string,accountId:string,grant
     $3::uuid=ANY(bandwidth_bound_grants) AS bound FROM vpn_account_policies WHERE router_id=$1 AND account_id=$2`,[routerId,accountId,grantId])).rows[0];
   return Boolean(policy && ((!cap && !policy.metered) || policy.bound));
 }
-type Grant = {id:string; request_id:string; protocol:AccessProtocol; profile:string; login:string};
+type Grant = {id:string; request_id:string; protocol:AccessProtocol; profile:string; login:string;connection_held:boolean};
 type Result = FairConfig & {accountCount:number;lastAppliedAt:Date|null;lastError:string|null;warnings:string[]};
 const disabled:Result = {enabled:false,downloadBps:null,uploadBps:null,accountCount:0,lastAppliedAt:null,lastError:null,warnings:[]};
 const statusFields = 'enabled,upload_bps "uploadBps",download_bps "downloadBps",account_count "accountCount",last_applied_at "lastAppliedAt",last_error "lastError",warnings';
@@ -141,7 +142,10 @@ async function getAccountTargets(client:RouterOsClient, routerId:string, db:Pool
     host(p.client_ip::inet) client_ip,i.name interface_name,v.quota_limit_bytes,${policyFields}
     FROM vpn_accounts a LEFT JOIN peers p ON a.peer_id=p.id LEFT JOIN wireguard_interfaces i ON i.id=p.interface_id
     LEFT JOIN vpn_account_policies v ON v.router_id=a.router_id AND v.account_id=a.id WHERE a.router_id=$1`,[routerId])).rows;
-  const grants = (await db.query<Grant>(`SELECT id,request_id,protocol,profile,login FROM vpn_grants WHERE router_id=$1
+  const devices = (await db.query<WireGuardMember & {parent_peer_id:string}>(`SELECT p.parent_peer_id,p.id peer_id,p.public_key,p.lifecycle_status,
+    host(p.client_ip::inet) client_ip,i.name interface_name FROM peers p JOIN wireguard_interfaces i ON i.id=p.interface_id
+    WHERE p.router_id=$1 AND p.parent_peer_id IS NOT NULL ORDER BY p.id`,[routerId])).rows;
+  const grants = (await db.query<Grant>(`SELECT id,request_id,protocol,profile,login,connection_held FROM vpn_grants WHERE router_id=$1
     AND state IN ('active','pending','revoking')`, [routerId])).rows;
   const aliases = (await db.query<{account_id:string;ip:string}>("SELECT account_id,host(address) ip FROM vpn_fair_egress WHERE router_id=$1",[routerId])).rows;
   const proxyIp = new Map(aliases.map(row => [row.account_id,row.ip]));
@@ -178,25 +182,28 @@ async function getAccountTargets(client:RouterOsClient, routerId:string, db:Pool
     const warn = (message:string) => { warnings.push(account.name + ": " + message); status.problems.push(message); };
     const ids = new Set<string>();
     const interfaces = new Set<string>();
-    const remote = account.public_key ? peers.get(account.public_key) : undefined;
-    if (needsQueue && remote && (cap || !remote.disabled) && ["active","creating","needs_reconciliation"].includes(account.lifecycle_status ?? "")) {
-      const addresses = remote.allowedAddress.split(",").map(value => value.trim());
-      const hosts = addresses.filter(value => isIPv4(value.replace(/\/32$/, "")));
-      for (const value of hosts) ids.add(value);
-      if (hosts.length) interfaces.add(remote.interfaceName);
-      if (hosts.length !== addresses.length) {
-        const message = "Routed WireGuard subnets or IPv6 need a dedicated traffic classifier.";
-        if (cap) throw new Error(account.name + ": " + message);
-        warn(message);
+    // Every key contributes targets to the same subscriber, including staged
+    // devices whose addresses must be covered before RouterOS enables them.
+    for (const device of [account,...devices.filter(d=>d.parent_peer_id===account.id)]) {
+      const remote = device.public_key ? peers.get(device.public_key) : undefined;
+      if (needsQueue && remote && (cap || !remote.disabled) && ["active","creating","needs_reconciliation"].includes(device.lifecycle_status ?? "")) {
+        const addresses = remote.allowedAddress.split(",").map(value => value.trim());
+        const hosts = addresses.filter(value => isIPv4(value.replace(/\/32$/, "")));
+        for (const value of hosts) ids.add(value);
+        if (hosts.length) interfaces.add(remote.interfaceName);
+        if (hosts.length !== addresses.length) {
+          const message = "Routed WireGuard subnets or IPv6 need a dedicated traffic classifier.";
+          if (cap) throw new Error(account.name + ": " + message);
+          warn(message);
+        }
+      } else if (cap && device.lifecycle_status === "creating" && device.client_ip && isIPv4(device.client_ip)) {
+        ids.add(device.client_ip);
+        if (device.interface_name) interfaces.add(device.interface_name);
+      } else if (cap && device.peer_id && device.lifecycle_status === "active" && !remote) {
+        warn("The managed WireGuard peer was not present on RouterOS.");
+        const index=legacy.findIndex(row=>row.comment==="wireguard-control:peer:"+device.peer_id);
+        if (index!==-1) legacy.splice(index,1);
       }
-    } else if (cap && account.lifecycle_status === "creating" && account.client_ip && isIPv4(account.client_ip)) {
-      // The transaction has reserved this address. Install and confirm the queue before creating the remote WG peer.
-      ids.add(account.client_ip);
-      if (account.interface_name) interfaces.add(account.interface_name);
-    } else if (cap && account.peer_id && account.lifecycle_status === "active" && !remote) {
-      warn("The managed WireGuard peer was not present on RouterOS.");
-      const index=legacy.findIndex(row=>row.comment==="wireguard-control:peer:"+account.peer_id);
-      if (index!==-1) legacy.splice(index,1);
     }
     const accountGrants = grants.filter(grant => grant.request_id === account.id);
     if (needsQueue && accountGrants.some(g => !isPpp(g.protocol))) {
@@ -215,7 +222,10 @@ async function getAccountTargets(client:RouterOsClient, routerId:string, db:Pool
       if (!isPpp(grant.protocol)) continue;
       const marker = "wg-control:access:" + grant.id;
       const secret = secrets.find(s => s.name === grant.login && (s.comment === marker || s.comment === marker + ":policy") && s.service === grant.protocol);
-      if (!secret || (!cap && !status.metered && asYes(secret.disabled))) {
+      // A full account can free a slot on the next poll. Keep its idle
+      // device's persistent interface and queue target ready for login.
+      const held = grant.connection_held && secret?.comment === marker + ":policy";
+      if (!secret || (!cap && !status.metered && !held && asYes(secret.disabled))) {
         if ((cap || status.metered) && !secret) warn("Waiting for the managed " + grant.protocol + " login on RouterOS.");
         continue;
       }

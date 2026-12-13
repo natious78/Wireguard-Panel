@@ -40,19 +40,34 @@ export function boundEgress(configured, interfaces) {
 export function validateGrants(grants, allowed) {
   if (!Array.isArray(grants)) throw Error("Invalid panel grant response.");
   const ids = new Set();
+  const credentials = new Set();
+  const limits = new Map();
   const owner = new Map();
   const address = new Map();
   for (const grant of grants) {
-    if (!grant || !uuid.test(grant.id) || !uuid.test(grant.uuid) || !protocols.includes(grant.protocol) || ids.has(grant.id))
+    if (!grant || typeof grant.id !== "string" || !uuid.test(grant.id) || typeof grant.uuid !== "string" ||
+        !uuid.test(grant.uuid) || !protocols.includes(grant.protocol) || ids.has(grant.id))
       throw Error("Invalid or duplicated proxy grant.");
     ids.add(grant.id);
+    const credential = grant.protocol + ":" + grant.uuid.toLowerCase();
+    if (credentials.has(credential)) throw Error("Duplicated proxy credential.");
+    credentials.add(credential);
     if ((grant.requiresPolicy != null && typeof grant.requiresPolicy !== "boolean") ||
         (grant.expiresAt != null && (!grant.requiresPolicy || !Number.isFinite(Date.parse(grant.expiresAt)))))
       throw Error("Invalid account policy.");
-    if (grant.accountId != null && !uuid.test(grant.accountId)) throw Error("Invalid proxy account.");
+    if (grant.accountId != null && (typeof grant.accountId !== "string" || !uuid.test(grant.accountId)))
+      throw Error("Invalid proxy account.");
+    const limit = grant.connectionLimit ?? null;
+    if (limit !== null && (!grant.accountId || !Number.isInteger(limit) || limit < 0 || limit > 1000))
+      throw Error("Invalid account connection limit.");
+    if (grant.checkAdmission != null && (typeof grant.checkAdmission !== "boolean" ||
+        (grant.checkAdmission && limit === null))) throw Error("Invalid connection admission policy.");
     if (grant.egressIp != null && (!uuid.test(grant.accountId) || !allowed.includes(grant.egressIp)))
       throw Error("Panel assigned an unavailable subscriber egress address.");
     if (grant.accountId == null) continue;
+    if (limits.has(grant.accountId) && limits.get(grant.accountId) !== limit)
+      throw Error("Conflicting account connection limits.");
+    limits.set(grant.accountId, limit);
     const ip = grant.egressIp ?? null;
     if ((address.has(grant.accountId) && address.get(grant.accountId) !== ip) ||
         (ip && owner.has(ip) && owner.get(ip) !== grant.accountId))
@@ -63,9 +78,9 @@ export function validateGrants(grants, allowed) {
   return grants;
 }
 
-export function inbound(protocol, grants = []) {
+export function inbound(protocol, directory, grants = []) {
   return {
-    tag:protocol, listen:"127.0.0.1", port:protocol === "vless" ? 10086 : 10087, protocol,
+    tag:protocol, listen:directory + "/" + protocol + ".sock", protocol,
     settings:{
       ...(protocol === "vless" ? {decryption:"none"} : {}),
       clients:grants.map(grant => ({id:grant.uuid, email:email(grant)}))
@@ -90,12 +105,12 @@ export function routing(grants) {
   };
 }
 
-export function coreConfig(egressIps) {
+export function coreConfig(egressIps, directory) {
   return {
     log:{loglevel:"warning", access:"none"},
     api:{tag:"api", listen:"127.0.0.1:10085", services:["HandlerService","RoutingService","StatsService"]},
     stats:{}, policy:{levels:{"0":{statsUserUplink:true,statsUserDownlink:true}}},
-    inbounds:protocols.map(protocol => inbound(protocol)),
+    inbounds:protocols.map(protocol => inbound(protocol, directory)),
     // Unclassified traffic must never silently acquire the shared management address.
     outbounds:[
       {tag:"deny", protocol:"blackhole"},

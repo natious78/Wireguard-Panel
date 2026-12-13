@@ -1,10 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { NextRequest } from "next/server";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import {refreshMixedHandshakes} from "@/server/connection-admission";
 import { POST as accountRequest } from "@/app/api/vpn-access/route";
 import { POST as agentRequest } from "@/app/api/vpn-agent/route";
+import { POST as admitRequest } from "@/app/api/vpn-agent/admit/route";
 import { PUT as setPolicy, POST as resetUsage } from "@/app/api/accounts/[id]/policy/route";
 import { pollPppUsageAndPolicy } from "@/server/ppp-accounting";
+import { pollPppConnections } from "@/server/ppp-connections";
 import { pollRouterTraffic } from "@/server/traffic-accounting";
 import { setMockPeerTraffic } from "@/server/routeros/mock-client";
 import { query } from "@/lib/db";
@@ -118,7 +121,9 @@ describe.skipIf(process.env.VPN_INTEGRATION !== "true")("account provisioning AP
   });
   it("enforces expiry and then a shared quota across all six services through the account API",async()=>{
     const id=randomUUID(),ctx={params:Promise.resolve({id})};
-    const base={quotaLimitBytes:null,quotaPeriod:null,bandwidthMode:"unlimited",downloadLimitBps:null,uploadLimitBps:null,expiresAt:null};
+    // The test leaves one live WireGuard handshake after the quota reset.
+    // A second slot allows PPP logins to resume immediately.
+    const base={connectionLimit:2,quotaLimitBytes:null,quotaPeriod:null,bandwidthMode:"unlimited",downloadLimitBps:null,uploadLimitBps:null,expiresAt:null};
     const call=(method:"PUT"|"POST",body:Record<string,unknown>)=>(method==="PUT"?setPolicy:resetUsage)(
       new NextRequest("http://localhost/api/accounts/"+id+"/policy",{method,body:JSON.stringify({routerId,...body})}),ctx);
     const request={requestId:id,action:"create",routerId,name:"Universal account"};
@@ -161,6 +166,116 @@ describe.skipIf(process.env.VPN_INTEGRATION !== "true")("account provisioning AP
       await pollPppUsageAndPolicy(routerId);await check(false);
       } finally { counters.mockRestore(); }
     } finally { if ((await query("SELECT 1 FROM peers WHERE id=$1",[id])).rowCount) await deletePeer(id); }
+  });
+  it("uses live WireGuard and PPP observations for both proxy protocols and returns one remaining account budget",async()=>{
+    const id=randomUUID();
+    const policy={connectionLimit:2,quotaLimitBytes:null,quotaPeriod:null,bandwidthMode:"unlimited",
+      downloadLimitBps:null,uploadLimitBps:null,expiresAt:null};
+    const pair=await (await submit({action:"pair",routerId,host:"vpn.example.test"})).json();
+    const token=pair.data.token as string;
+    const request=(path:string,body:unknown,auth=token)=>new Request("http://localhost/api/vpn-agent"+path,{
+      method:"POST",headers:{authorization:"Bearer "+auth},body:JSON.stringify(body)});
+    const admit=async(grantId:string,count=1,auth=token)=>(await admitRequest(request("/admit",{grantId,count},auth))).status;
+    type Desired={id:string;accountId:string;connectionLimit?:number;checkAdmission?:boolean};
+    const report=async(body:unknown)=>{
+      const response=await agentRequest(request("",body));
+      expect(response.status).toBe(200);
+      return (await response.json() as Desired[]).filter(row=>row.accountId===id);
+    };
+    const counts=async()=>(await query(`SELECT wireguard_connections,ppp_connections,proxy_connections,proxy_observed_at
+      FROM vpn_account_connections WHERE router_id=$1 AND account_id=$2`,[routerId,id])).rows[0];
+    const proto=MockRouterOsClient.prototype;
+    try {
+      expect((await submit({requestId:id,action:"create",routerId,name:"Mixed admission",policy,
+        protocols:["vless","vmess","sstp"],wireguard:{interfaceId,poolId}})).status).toBe(200);
+      const rid=(await query("SELECT remote_id FROM peers WHERE id=$1",[id])).rows[0].remote_id;
+      const ppp=(await query("SELECT id,login FROM vpn_grants WHERE request_id=$1 AND protocol='sstp'",[id])).rows[0];
+      // Old companions can still load credentials but cannot request new-style admission.
+      const legacy=await report([]);
+      expect(legacy).toHaveLength(2);
+      expect(legacy.every(g=>g.connectionLimit===undefined&&g.checkAdmission===undefined)).toBe(true);
+      const applied=legacy.map(g=>g.id);
+      expect(await admit(applied[0])).toBe(403);
+      const snapshot=(connectedAccounts:Record<string,number>={},problem?:string)=>report({
+        applied,egressIps:[],connectedAccounts,problem,connectionVersion:1,statsVersion:1});
+      expect((await snapshot()).map(g=>[g.connectionLimit,g.checkAdmission])).toEqual([[2,true],[2,true]]);
+      expect(await admit(applied[0],2)).toBe(204);
+      expect(await admit(applied[0],3)).toBe(409);
+      expect(await admit(ppp.id)).toBe(403);
+      expect(await admit(applied[0],0)).toBe(400);
+      expect(await admit(applied[0],1,"")).toBe(401);
+      expect((await agentRequest(request("",{applied,egressIps:[],connectionVersion:1,connectedAccounts:{[id]:-1}}))).status).toBe(400);
+
+      setMockPeerTraffic(rid,1n,2n);
+      expect((await counts()).wireguard_connections).toBe(0);
+      expect(await admit(applied[0])).toBe(204);
+      expect(await admit(applied[1],2)).toBe(409);
+      let active=[{name:ppp.login,service:"sstp",".id":"*77","session-id":"0x77",uptime:"11s"}];
+      const list=vi.spyOn(proto,"listPppSessions").mockImplementation(async()=>active);
+      expect(await admit(applied[0])).toBe(409);
+      expect(await admit(applied[1])).toBe(409);
+      expect((await counts()).ppp_connections).toBe(0);
+      expect(await refreshMixedHandshakes()).toEqual({failed:0});
+      expect((await counts()).wireguard_connections).toBe(1);
+      await pollRouterTraffic(routerId);
+      await pollPppConnections(routerId);
+      expect(await counts()).toMatchObject({wireguard_connections:1,ppp_connections:1,proxy_connections:0});
+      expect((await snapshot()).map(g=>g.connectionLimit)).toEqual([0,0]);
+      list.mockRejectedValueOnce(new Error("offline"));
+      expect(await admit(applied[0])).toBe(503);
+      active=[];
+      await pollPppConnections(routerId);
+      expect((await snapshot()).map(g=>g.connectionLimit)).toEqual([1,1]);
+      expect(await admit(applied[1])).toBe(204);
+      await snapshot({[id]:1});
+      expect(await counts()).toMatchObject({proxy_connections:1,proxy_observed_at:expect.any(Date)});
+      await pollPppConnections(routerId);
+      const disabled=async()=>(await new MockRouterOsClient().listPppSecrets()).find(s=>s.name===ppp.login)?.disabled;
+      expect(await disabled()).toBe("true");
+      await snapshot();
+      expect((await counts()).proxy_connections).toBe(0);
+      await pollPppConnections(routerId);
+      expect(await disabled()).toBe("false");
+      await snapshot({[id]:1},"core");
+      expect((await counts()).proxy_connections).toBe(0);
+      await query("UPDATE vpn_account_policies SET expires_at=now()-interval '1 minute' WHERE account_id=$1",[id]);
+      expect(await admit(applied[0])).toBe(403);
+    } finally {
+      vi.restoreAllMocks();
+      if ((await query("SELECT 1 FROM peers WHERE id=$1",[id])).rowCount) await deletePeer(id);
+      await query("DELETE FROM vpn_grants WHERE request_id=$1",[id]);
+    }
+  });
+  it("isolates proxy connection reports and admission by the paired router",async()=>{
+    const second=(await query(`INSERT INTO routers(name,management_ip,api_port,username_encrypted,password_encrypted)
+      VALUES($1,'192.0.2.62',8728,$2,$2) RETURNING id`,[randomUUID(),encryptSecret("demo")])).rows[0].id;
+    const id=randomUUID();
+    const pair=async(routerId:string)=>(await (await submit({action:"pair",routerId,host:"vpn.example.test"})).json()).data.token as string;
+    const message=(auth:string,body:unknown)=>new Request("http://localhost/api/vpn-agent",{
+      method:"POST",headers:{authorization:"Bearer "+auth},body:JSON.stringify(body)});
+    const report=(auth:string,n:number)=>agentRequest(message(auth,{applied:[],egressIps:[],connectionVersion:1,connectedAccounts:{[id]:n}}));
+    const used=async()=>(await query("SELECT proxy_connections FROM vpn_account_policies WHERE account_id=$1",[id])).rows[0].proxy_connections;
+    try {
+      const token=await pair(second),foreign=await pair(routerId);
+      expect((await submit({requestId:id,action:"create",routerId:second,name:"Other router",protocols:["vmess"]})).status).toBe(200);
+      const [desired]=await (await report(token,1)).json();
+      expect(desired).toMatchObject({accountId:id,connectionLimit:1,checkAdmission:false});
+      expect(await used()).toBe(1);
+      expect((await report(foreign,0)).status).toBe(200);
+      expect(await used()).toBe(1);
+      const admit=async(auth:string)=>(await admitRequest(message(auth,{grantId:desired.id,count:1}))).status;
+      expect(await admit(foreign)).toBe(403);
+      expect(await admit(token)).toBe(204);
+      const replacement=await pair(second);
+      expect(await admit(token)).toBe(403);
+      expect((await report(token,0)).status).toBe(401);
+      expect(await admit(replacement)).toBe(403);
+      expect((await report(replacement,0)).status).toBe(200);
+      expect(await admit(replacement)).toBe(204);
+    } finally {
+      await query("DELETE FROM vpn_grants WHERE router_id=$1",[second]);
+      await query("DELETE FROM routers WHERE id=$1",[second]);
+    }
   });
   it("rejects disabled routers and unavailable PPP inbounds before saving any requested services", async()=>{
     const requestId=randomUUID();

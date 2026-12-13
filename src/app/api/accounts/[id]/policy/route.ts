@@ -5,7 +5,7 @@ import { audit } from "@/lib/audit";
 import { validateCsrf } from "@/lib/csrf";
 import { fail, handleApiError, ok } from "@/lib/api";
 import { query } from "@/lib/db";
-import { accountPolicyInput, editAccountPolicy, resetAccountUsage } from "@/server/account-policy";
+import { DeviceLimitConflict, accountPolicyInput, editAccountPolicy, resetAccountUsage } from "@/server/account-policy";
 
 type Context={params:Promise<{id:string}>};
 export async function GET(req:NextRequest,{params}:Context) {
@@ -29,9 +29,10 @@ async function write(req:NextRequest,{params}:Context,reset:boolean) {
     if (reset) z.literal("reset_usage").parse(body.action);
     const result=reset?await resetAccountUsage(router,id):await editAccountPolicy(router,id,accountPolicyInput.parse(body));
     await audit({user:auth.user,routerId:router,action:reset?"account_usage_reset":"account_policy_updated",
-      result:"success",details:{accountId:id}});
+      result:"success",details:{accountId:id,connectionLimit:result.connection_limit}});
     return ok(result);
   } catch(error) {
+    if (error instanceof DeviceLimitConflict) return fail(error.message,409);
     if (error instanceof Error && error.message==="Account not found.") return fail(error.message,404);
     return handleApiError(error);
   }

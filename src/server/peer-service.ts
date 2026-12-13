@@ -20,8 +20,11 @@ export class ReconciliationConflictError extends Error {
   constructor(message: string, public readonly observed?: unknown) { super(message); this.name = "ReconciliationConflictError"; }
 }
 
+export class PeerRequestConflict extends Error {}
+
 export type CreatePeerInput = {
   requestId?: string;
+  parentPeerId?: string;
   routerId: string;
   interfaceId: string;
   poolId:string;
@@ -58,11 +61,14 @@ type InterfaceRow = {
 
 export async function createPeer(input: CreatePeerInput) {
   const peerId = input.requestId ?? randomUUID();
+  const accountId = input.parentPeerId ?? peerId;
   if (input.requestId) {
-    const existing=(await query("SELECT id, name, created_by, router_id, pool_id, client_ip, lifecycle_status FROM peers WHERE id=$1",[peerId])).rows[0];
+    if (input.parentPeerId && (await query("SELECT 1 FROM peer_archives WHERE peer_id=$1 LIMIT 1",[peerId])).rowCount)
+      throw new PeerRequestConflict("This WireGuard device was revoked. Start a new device request.");
+    const existing=(await query("SELECT id, parent_peer_id, name, created_by, router_id, pool_id, client_ip, lifecycle_status FROM peers WHERE id=$1",[peerId])).rows[0];
     if(existing){
-      if(existing.lifecycle_status!=="active" || existing.name!==input.name || existing.router_id!==input.routerId || existing.created_by!==input.userId || existing.pool_id!==input.poolId)
-        throw new Error("Review the existing provisioning request before retrying.");
+      if(existing.parent_peer_id!==(input.parentPeerId??null) || existing.lifecycle_status!=="active" || existing.name!==input.name || existing.router_id!==input.routerId || existing.created_by!==input.userId || existing.pool_id!==input.poolId)
+        throw new PeerRequestConflict("Review the existing provisioning request before retrying.");
       return {id:peerId,clientIp:existing.client_ip as string,poolId:existing.pool_id as string};
     }
   }
@@ -99,9 +105,9 @@ export async function createPeer(input: CreatePeerInput) {
           pool_id,endpoint_override,endpoint_port_override,remote_disabled,last_handshake_parse_valid,
           qr_config_hash,qr_png_encrypted,qr_svg_encrypted,qr_generated_at,profile_id,bandwidth_mode,bandwidth_profile_id,
           download_limit_bps,upload_limit_bps,burst_download_bps,burst_upload_bps,burst_time_seconds,
-          lifecycle_status,sync_state,desired_state)
+          lifecycle_status,sync_state,desired_state,parent_peer_id)
          VALUES($1,$2,$3,NULL,$4,$5,'managed',$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,
-          false,true,$24,$25,$26,now(),$27,$28,$29,$30,$31,$32,$33,$34,'creating','pending',$35)`,
+          false,true,$24,$25,$26,now(),$27,$28,$29,$30,$31,$32,$33,$34,'creating','pending',$35,$36)`,
         [peerId,router.id, wgInterface.id, input.name, input.description || null, keys.publicKey,
           encryptSecret(keys.privateKey), keys.presharedKey ? encryptSecret(keys.presharedKey) : null,
           clientIp, allowedAddress, clientAllowed,dns,keepalive,mtu,
@@ -110,7 +116,7 @@ export async function createPeer(input: CreatePeerInput) {
           pool.id,input.endpointOverride||null,input.endpointPortOverride||null,qr.hash,qr.pngEncrypted,qr.svgEncrypted,
           input.profileId??null,input.bandwidthMode??"default",input.bandwidthProfileId??null,input.downloadLimitBps?.toString()??null,
           input.uploadLimitBps?.toString()??null,input.burstDownloadBps?.toString()??null,input.burstUploadBps?.toString()??null,
-          input.burstTimeSeconds??null,JSON.stringify({interfaceName:wgInterface.name,allowedAddress,comment:input.description||"",persistentKeepalive:keepalive,disabled:false})],
+          input.burstTimeSeconds??null,JSON.stringify({interfaceName:wgInterface.name,allowedAddress,comment:input.description||"",persistentKeepalive:keepalive,disabled:false}),input.parentPeerId??null],
       );
       await claimPoolAddress(db,pool,clientIp,peerId,input.name);
       await db.query("UPDATE management_operations SET peer_id=$2,updated_at=now() WHERE id=$1", [operationId, peerId]);
@@ -126,12 +132,12 @@ export async function createPeer(input: CreatePeerInput) {
       const pool = await lockPoolForPeer(db, input.poolId, input.routerId, input.interfaceId);
       await choosePoolAddress(db, pool, latestRemotePeers, stagedPeer.clientIp, peerId);
     });
-    const preinstalled = await accountNeedsCap(router.id,peerId) ? await applyPeerBandwidth(peerId) : null;
+    const preinstalled = await accountNeedsCap(router.id,accountId) ? await applyPeerBandwidth(peerId) : null;
     await withTransaction(async db=>{
       await db.query("SELECT id FROM peers WHERE id=$1 FOR UPDATE",[peerId]);
-      await db.query("SELECT 1 FROM vpn_account_policies WHERE router_id=$1 AND account_id=$2 FOR UPDATE",[router.id,peerId]);
-      const {blocked_reason:reason}=await getAccountPolicyState(db,router.id,peerId);
-      if (!await isWireGuardBandwidthReady(router.id,peerId,stagedPeer.clientIp,db)) throw new Error("The shared account bandwidth changed. Retry when its queue is verified.");
+      await db.query("SELECT 1 FROM vpn_account_policies WHERE router_id=$1 AND account_id=$2 FOR UPDATE",[router.id,accountId]);
+      const {blocked_reason:reason}=await getAccountPolicyState(db,router.id,accountId);
+      if (!await isWireGuardBandwidthReady(router.id,accountId,stagedPeer.clientIp,db)) throw new Error("The shared account bandwidth changed. Retry when its queue is verified.");
       remoteId = await client.createPeer({interfaceName:wgInterface.name,publicKey:stagedPeer.keys.publicKey,allowedAddress:stagedPeer.allowedAddress,
         comment:input.description||"",persistentKeepalive:stagedPeer.keepalive,presharedKey:stagedPeer.keys.presharedKey??undefined,disabled:!!reason});
       await db.query(`UPDATE peers SET disabled=$2,disabled_reason=$3,expired=$4,
@@ -176,6 +182,7 @@ export async function createPeer(input: CreatePeerInput) {
 }
 
 type ConfigRow = {
+  client_address_prefix:number|null; client_keepalive:number|null; client_listen_port:number|null;
   id: string; name: string; private_key_encrypted: string | null; preshared_key_encrypted: string | null;
   client_ip: string | null; dns_server: string; client_allowed_ips: string; persistent_keepalive: number; mtu: number;
   endpoint_override: string | null; endpoint_port_override: number | null; interface_public_key: string; listen_port: number;
@@ -186,6 +193,7 @@ export async function getPeerConfig(peerId: string) {
   const result = await query<ConfigRow>(
     `SELECT p.id,p.name,p.private_key_encrypted,p.preshared_key_encrypted,p.client_ip,p.dns_server,
       p.client_allowed_ips,p.persistent_keepalive,p.mtu,p.endpoint_override,p.endpoint_port_override,
+      p.client_address_prefix,p.client_keepalive,p.client_listen_port,
       i.public_key interface_public_key,i.listen_port,r.endpoint_hostname,r.endpoint_ip,r.management_ip
      FROM peers p JOIN wireguard_interfaces i ON i.id=p.interface_id JOIN routers r ON r.id=p.router_id WHERE p.id=$1`,
     [peerId],
@@ -196,13 +204,15 @@ export async function getPeerConfig(peerId: string) {
   return {
     name: peer.name,
     config: generateClientConfig({
-      privateKey: decryptSecret(peer.private_key_encrypted), clientIp: peer.client_ip, dns: peer.dns_server,
+      privateKey: decryptSecret(peer.private_key_encrypted),
+      clientIp: peer.client_address_prefix!=null ? peer.client_ip.split("/")[0]+"/"+peer.client_address_prefix : peer.client_ip,
+      dns: peer.dns_server, listenPort:peer.client_listen_port,
       serverPublicKey: peer.interface_public_key,
       presharedKey: peer.preshared_key_encrypted ? decryptSecret(peer.preshared_key_encrypted) : null,
       allowedIps: peer.client_allowed_ips,
       endpointHost: peer.endpoint_override || peer.endpoint_hostname || peer.endpoint_ip || peer.management_ip,
       endpointPort: peer.endpoint_port_override || peer.listen_port,
-      persistentKeepalive: peer.persistent_keepalive, mtu: peer.mtu,
+      persistentKeepalive: peer.client_keepalive??peer.persistent_keepalive, mtu: peer.mtu,
     }),
   };
 }
@@ -213,9 +223,10 @@ export async function setPeerEnabled(peerId: string, enabled: boolean, reason: "
   try {
     await withTransaction(async db=>{
       const locked=(await db.query<MutablePeerRow>("SELECT * FROM peers WHERE id=$1 FOR UPDATE",[peerId])).rows[0];
-      await db.query("SELECT 1 FROM vpn_account_policies WHERE router_id=$1 AND account_id=$2 FOR UPDATE",[locked.router_id,peerId]);
-      const policy=await getAccountPolicyState(db,locked.router_id,peerId);
-      if (enabled && !(await isWireGuardBandwidthReady(locked.router_id,peerId,locked.client_ip,db))) throw new Error("Bandwidth enforcement is pending for this account.");
+      const accountId=locked.parent_peer_id??peerId;
+      await db.query("SELECT 1 FROM vpn_account_policies WHERE router_id=$1 AND account_id=$2 FOR UPDATE",[locked.router_id,accountId]);
+      const policy=await getAccountPolicyState(db,locked.router_id,accountId);
+      if (enabled && !(await isWireGuardBandwidthReady(locked.router_id,accountId,locked.client_ip,db))) throw new Error("Bandwidth enforcement is pending for this account.");
       if (enabled && policy.blocked_reason) throw new Error(`The account is blocked by its ${policy.blocked_reason} policy.`);
       const remote=await assertCurrentRemote(client,locked);
       await client.updatePeer(remote.id,{disabled:!enabled});
@@ -229,15 +240,27 @@ export async function setPeerEnabled(peerId: string, enabled: boolean, reason: "
   } finally { await client.close(); }
 }
 
+async function guardPrimaryPeer(peerId:string,deleting:boolean) {
+  await withTransaction(async db=>{
+    const locked=await db.query("SELECT lifecycle_status FROM peers WHERE id=$1 FOR UPDATE",[peerId]);
+    if (!locked.rowCount || locked.rows[0].lifecycle_status==="pending_cleanup") throw new Error("Peer is missing or already being removed.");
+    if ((await db.query("SELECT 1 FROM peers WHERE parent_peer_id=$1 LIMIT 1",[peerId])).rowCount)
+      throw new Error("Revoke additional WireGuard devices before deleting or moving the primary peer.");
+    if (deleting) await db.query("UPDATE peers SET lifecycle_status='pending_cleanup',updated_at=now() WHERE id=$1",[peerId]);
+  });
+}
+
 export async function deletePeer(peerId: string, userId?: string) {
   const row = await mutablePeer(peerId);
   const operationId = await startOperation({ type: "peer_delete", routerId: row.router_id, peerId, userId: userId ?? null, context: { name: row.name, clientIp: row.client_ip } });
   const router = await getRouter(row.router_id);
   const client = clientForRouter(router);
   let remoteDeleted = false;
+  let marked = false;
   try {
     const remote = await assertCurrentRemote(client, row);
-    await query("UPDATE peers SET lifecycle_status='pending_cleanup',updated_at=now() WHERE id=$1", [peerId]);
+    await guardPrimaryPeer(peerId,true);
+    marked = true;
     await client.deletePeer(remote.id);
     remoteDeleted = true;
     const stillExists = (await client.getPeers()).some((peer) => peer.id === remote.id || peer.publicKey === row.public_key);
@@ -266,7 +289,7 @@ export async function deletePeer(peerId: string, userId?: string) {
       await query("UPDATE peers SET lifecycle_status='pending_cleanup',sync_state='error',bandwidth_sync_state='pending_cleanup',updated_at=now() WHERE id=$1", [peerId]).catch(() => undefined);
       await failOperation(operationId, error, "pending_cleanup", { remotePeerDeleted: true }).catch(() => undefined);
     } else {
-      await query("UPDATE peers SET lifecycle_status='active',updated_at=now() WHERE id=$1", [peerId]).catch(() => undefined);
+      if (marked) await query("UPDATE peers SET lifecycle_status=$2,updated_at=now() WHERE id=$1", [peerId,row.lifecycle_status]).catch(() => undefined);
       await failOperation(operationId, error, "failed").catch(() => undefined);
     }
     throw error;
@@ -303,6 +326,7 @@ export type UpdatePeerInput = {
 
 export async function updatePeer(peerId: string, input: UpdatePeerInput) {
   const row = await mutablePeer(peerId);
+  if (row.parent_peer_id) throw new Error("Edit the shared policy on the primary account. To change this device’s network, revoke and provision it again.");
   const operationId = await startOperation({ type: "peer_update", routerId: row.router_id, peerId, userId: input.userId ?? null, context: { targetRouterId: input.routerId, targetInterfaceId: input.interfaceId } });
   const targetInterfaceResult = await query<InterfaceRow>("SELECT * FROM wireguard_interfaces WHERE id=$1 AND router_id=$2", [input.interfaceId,input.routerId]);
   const targetInterface = targetInterfaceResult.rows[0];
@@ -321,6 +345,7 @@ export async function updatePeer(peerId: string, input: UpdatePeerInput) {
   let recoveryClientIp:string|null=null;
   let databaseCommitted=false;
   try {
+    if (changingRouter) await guardPrimaryPeer(peerId,false);
     const remote = await assertCurrentRemote(sourceClient, row);
     originalRemote=remote;
     const targetPeers = await targetClient.getPeers();
@@ -337,7 +362,7 @@ export async function updatePeer(peerId: string, input: UpdatePeerInput) {
       || (input.profileId !== undefined && input.profileId !== row.profile_id);
     let updated;
     if (changingRouter) {
-      if (!row.private_key_encrypted) throw new Error("Imported peers cannot be moved across routers because their client key material is not managed by this application.");
+      if (row.origin==="imported" || !row.private_key_encrypted) throw new Error("Imported peers cannot be moved across routers.");
       createdTargetId = await targetClient.createPeer({
         interfaceName:targetInterface.name,publicKey:row.public_key,allowedAddress,comment:input.description||"",
         persistentKeepalive:input.persistentKeepalive,presharedKey:row.preshared_key_encrypted?decryptSecret(row.preshared_key_encrypted):undefined,disabled:true,
@@ -472,6 +497,8 @@ export async function regeneratePeerKeys(peerId: string, usePresharedKey: boolea
 }
 
 type MutablePeerRow = {
+  origin:"managed"|"imported";
+  parent_peer_id:string|null;lifecycle_status:string;
   id:string;name:string;description:string|null;router_id:string;interface_id:string;pool_id:string|null;remote_id:string|null;public_key:string;private_key_encrypted:string|null;preshared_key_encrypted:string|null;client_ip:string|null;allowed_address:string;remote_fingerprint:string|null;created_at:Date;
   lifetime_rx_bytes:string;lifetime_tx_bytes:string;
   profile_id:string|null;bandwidth_mode:"default"|"unlimited"|"custom"|"profile";bandwidth_profile_id:string|null;download_limit_bps:string|null;upload_limit_bps:string|null;burst_download_bps:string|null;burst_upload_bps:string|null;burst_time_seconds:number|null;
@@ -541,6 +568,7 @@ async function quotaConfiguration(row:MutablePeerRow,input:UpdatePeerInput,db:Po
 
 export async function resetPeerQuotaUsage(peerId:string) {
   const peer=await mutablePeer(peerId);
+  if (peer.parent_peer_id) throw new Error("Reset shared usage on the primary account.");
   const old=await getAccountPolicyState(database,peer.router_id,peerId);
   await resetAccountUsage(peer.router_id,peerId);
   await reconcileWireguardPolicy(peer.router_id,peerId);
@@ -549,6 +577,7 @@ export async function resetPeerQuotaUsage(peerId:string) {
 
 export async function temporarilyReenablePeer(peerId:string,minutes=60) {
   const peer=await mutablePeer(peerId);
+  if (peer.parent_peer_id) throw new Error("Apply the temporary override on the primary account.");
   const result=await withTransaction(async db=>{
     const locked=(await db.query<MutablePeerRow>("SELECT * FROM peers WHERE id=$1 FOR UPDATE",[peerId])).rows[0];
     await db.query("SELECT 1 FROM vpn_account_policies WHERE router_id=$1 AND account_id=$2 FOR UPDATE",[peer.router_id,peerId]);

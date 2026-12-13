@@ -6,6 +6,7 @@ import { getQuotaPolicy } from "./settings";
 
 const bytes = z.string().refine(v=>/^[1-9]\d{0,18}$/.test(v) && BigInt(v)<=9223372036854775807n,"Enter a positive integer in the supported range.");
 export const accountPolicyInput = z.object({
+  connectionLimit:z.number().int().min(1).max(1000).optional(),
   quotaLimitBytes:bytes.nullable(), quotaPeriod:z.enum(["one_time","daily","weekly","monthly"]).nullable(),
   expiresAt:z.string().datetime({offset:true}).nullable(),
   bandwidthMode:z.enum(["default","unlimited","custom"]), downloadLimitBps:bytes.nullable(), uploadLimitBps:bytes.nullable(),
@@ -16,7 +17,7 @@ export const accountPolicyInput = z.object({
 });
 export type AccountPolicyInput = z.infer<typeof accountPolicyInput>;
 export type PolicyState = {
-  router_id:string; account_id:string; blocked_reason:"expired"|"quota"|null;
+  router_id:string; account_id:string; connection_limit:number|null; blocked_reason:"expired"|"quota"|null;
   quota_limit_bytes:string|null; quota_period:QuotaPeriod|null; quota_period_started_at:Date|null; quota_period_ends_at:Date|null;
   quota_bypass_until:Date|null; expires_at:Date|null; lifetime_rx_bytes:string; lifetime_tx_bytes:string;
   period_rx_bytes:string;period_tx_bytes:string;bandwidth_mode:"default"|"unlimited"|"custom";
@@ -35,10 +36,10 @@ export async function reserveAccountPolicy(routerId:string,accountId:string,inpu
   const value=accountPolicyInput.parse(input);
   const window=value.quotaPeriod?quotaPeriodWindow(new Date(),value.quotaPeriod,await getQuotaPolicy()):null;
   await pool.query(`INSERT INTO vpn_account_policies(router_id,account_id,quota_limit_bytes,quota_period,quota_period_started_at,
-    quota_period_ends_at,expires_at,bandwidth_mode,download_limit_bps,upload_limit_bps)
-    VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT DO NOTHING`,
+    quota_period_ends_at,expires_at,bandwidth_mode,download_limit_bps,upload_limit_bps,connection_limit)
+    VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT DO NOTHING`,
     [routerId,accountId,value.quotaLimitBytes,value.quotaPeriod,window?.start,window?.end,value.expiresAt,value.bandwidthMode,
-      value.downloadLimitBps,value.uploadLimitBps]);
+      value.downloadLimitBps,value.uploadLimitBps,value.connectionLimit??1]);
 }
 async function lockPolicy(db:PoolClient,routerId:string,accountId:string) {
   const {rows}=await db.query<PolicyState>("SELECT * FROM vpn_account_policies WHERE router_id=$1 AND account_id=$2 FOR UPDATE",[routerId,accountId]);
@@ -109,17 +110,29 @@ export async function recordAccountCounters(db:PoolClient,s:CounterSample) {
 async function lockMember(db:PoolClient,routerId:string,accountId:string) {
   // Match traffic ingestion lock order (peer then account). Reservations that
   // never became subscribers cannot be edited or exposed by the account API.
-  await db.query("SELECT id FROM peers WHERE router_id=$1 AND id=$2 FOR UPDATE",[routerId,accountId]);
+  await db.query("SELECT id FROM peers WHERE router_id=$1 AND coalesce(parent_peer_id,id)=$2 ORDER BY parent_peer_id NULLS FIRST,id FOR UPDATE",[routerId,accountId]);
   const member=await db.query("SELECT 1 FROM vpn_accounts WHERE router_id=$1 AND id=$2",[routerId,accountId]);
   if (!member.rowCount) throw new Error("Account not found.");
   await rollAccountPeriod(db,routerId,accountId);
   await db.query("SELECT set_config('wg.policy_mirror','on',true)");
   return lockPolicy(db,routerId,accountId);
 }
+export class DeviceLimitConflict extends Error {}
 export async function editAccountPolicy(routerId:string,accountId:string,input:AccountPolicyInput) {
   const v=accountPolicyInput.parse(input);
   const bindingsChanged=await withTransaction(async db=>{
     const p=await lockMember(db,routerId,accountId);
+    const limit=v.connectionLimit ?? p.connection_limit;
+    if(limit!==null && (p.connection_limit===null || limit<p.connection_limit)) {
+      const conflicts=await db.query<{protocol:string; count:number}>(`
+        SELECT protocol, count(*)::int AS count FROM (
+          SELECT 'WireGuard' protocol FROM peers WHERE router_id=$1 AND coalesce(parent_peer_id,id)=$2
+          UNION ALL
+          SELECT upper(protocol) FROM vpn_grants WHERE router_id=$1 AND request_id=$2 AND protocol IN ('l2tp','sstp','ovpn')
+        ) devices GROUP BY protocol HAVING count(*)>$3 ORDER BY protocol`,[routerId,accountId,limit]);
+      if(conflicts.rows.length) throw new DeviceLimitConflict("Remove extra devices first. " +
+        conflicts.rows.map(row=>row.protocol+" has "+row.count+" credentials").join(", ")+".");
+    }
     const now=new Date(), newPeriod=p.quota_period!==v.quotaPeriod;
     if (newPeriod) await archive(db,p,"configuration_changed",now);
     const w=newPeriod && v.quotaPeriod ? quotaPeriodWindow(now,v.quotaPeriod,await getQuotaPolicy(db)):null;
@@ -129,19 +142,19 @@ export async function editAccountPolicy(routerId:string,accountId:string,input:A
       quota_period_started_at=$6,quota_period_ends_at=$7,period_rx_bytes=CASE WHEN $8 THEN 0 ELSE period_rx_bytes END,
       period_tx_bytes=CASE WHEN $8 THEN 0 ELSE period_tx_bytes END,
       quota_bypass_until=CASE WHEN $8 OR quota_limit_bytes IS DISTINCT FROM $3 THEN NULL ELSE quota_bypass_until END,
-      bandwidth_mode=$9,download_limit_bps=$10,upload_limit_bps=$11,
+      connection_limit=$13,bandwidth_mode=$9,download_limit_bps=$10,upload_limit_bps=$11,
       bandwidth_error=CASE WHEN $12 THEN NULL ELSE bandwidth_error END,bandwidth_verified_at=CASE WHEN $12 THEN NULL ELSE bandwidth_verified_at END,
       bandwidth_bound_grants=CASE WHEN $12 THEN '{}'::uuid[] ELSE bandwidth_bound_grants END WHERE router_id=$1 AND account_id=$2`,
-      [routerId,accountId,v.quotaLimitBytes,v.quotaPeriod,v.expiresAt,start,end,newPeriod,v.bandwidthMode,v.downloadLimitBps,v.uploadLimitBps,speed]);
+      [routerId,accountId,v.quotaLimitBytes,v.quotaPeriod,v.expiresAt,start,end,newPeriod,v.bandwidthMode,v.downloadLimitBps,v.uploadLimitBps,speed,limit]);
     await db.query(`UPDATE peers SET quota_limit_bytes=$3,quota_period=$4,expires_at=$5,quota_period_started_at=$6,quota_period_ends_at=$7,
       period_rx_bytes=CASE WHEN $8 THEN 0 ELSE period_rx_bytes END,period_tx_bytes=CASE WHEN $8 THEN 0 ELSE period_tx_bytes END,
       quota_bypass_until=CASE WHEN $8 OR quota_limit_bytes IS DISTINCT FROM $3 THEN NULL ELSE quota_bypass_until END,
-      quota_reached_at=CASE WHEN $8 THEN NULL ELSE quota_reached_at END WHERE router_id=$1 AND id=$2`,
+      quota_reached_at=CASE WHEN $8 THEN NULL ELSE quota_reached_at END WHERE router_id=$1 AND coalesce(parent_peer_id,id)=$2`,
       [routerId,accountId,v.quotaLimitBytes,v.quotaPeriod,v.expiresAt,start,end,newPeriod]);
     if (speed) {
       await db.query(`UPDATE peers SET bandwidth_mode=$3,bandwidth_profile_id=NULL,download_limit_bps=$4,upload_limit_bps=$5,
         burst_download_bps=NULL,burst_upload_bps=NULL,burst_threshold_download_bps=NULL,burst_threshold_upload_bps=NULL,
-        burst_time_seconds=NULL,bandwidth_sync_state='pending' WHERE router_id=$1 AND id=$2`,[routerId,accountId,v.bandwidthMode,v.downloadLimitBps,v.uploadLimitBps]);
+        burst_time_seconds=NULL,bandwidth_sync_state='pending' WHERE router_id=$1 AND coalesce(parent_peer_id,id)=$2`,[routerId,accountId,v.bandwidthMode,v.downloadLimitBps,v.uploadLimitBps]);
       await db.query("UPDATE vpn_fair_egress SET ready=false WHERE router_id=$1 AND account_id=$2",[routerId,accountId]);
     }
     return speed || Boolean(p.quota_limit_bytes)!==Boolean(v.quotaLimitBytes);
@@ -166,7 +179,7 @@ export async function resetAccountUsage(routerId:string,accountId:string) {
     await db.query(`UPDATE vpn_account_policies SET period_rx_bytes=0,period_tx_bytes=0,quota_period_started_at=$3,quota_period_ends_at=$4,
       quota_bypass_until=NULL WHERE router_id=$1 AND account_id=$2`,[routerId,accountId,now,w.end]);
     await db.query(`UPDATE peers SET period_rx_bytes=0,period_tx_bytes=0,quota_period_started_at=$3,quota_period_ends_at=$4,
-      quota_bypass_until=NULL,quota_reached_at=NULL,quota_usage_when_disabled=NULL WHERE router_id=$1 AND id=$2`,[routerId,accountId,now,w.end]);
+      quota_bypass_until=NULL,quota_reached_at=NULL,quota_usage_when_disabled=NULL WHERE router_id=$1 AND coalesce(parent_peer_id,id)=$2`,[routerId,accountId,now,w.end]);
   });
   const {reconcileWireguardPolicy}=await import("./wireguard-policy");
   await reconcileWireguardPolicy(routerId,accountId).catch(()=>undefined);

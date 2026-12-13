@@ -11,6 +11,7 @@ import { getPerformancePolicy, getQuotaPolicy, getStatusThresholds, type StatusT
 
 type AccountingPeer = {
   id: string;
+  parent_peer_id: string | null;
   name: string;
   router_id: string;
   remote_id: string | null;
@@ -51,20 +52,34 @@ export async function pollRouterTraffic(routerId: string) {
       client.getPeers(),
       query<AccountingPeer>("SELECT * FROM peers WHERE router_id=$1 ORDER BY id", [routerId]),
     ]);
+    const accounts=new Set<string>();
+    const snapshots=new Map(remotePeers.map(peer=>[peer.publicKey,peer]));
     for (const local of localPeers.rows) {
-      const remote = remotePeers.find((item) => item.publicKey === local.public_key);
+      const remote = snapshots.get(local.public_key);
       if (!remote) continue;
       try {
         if (!await recordObservation(local.id, remote, policy, thresholds, performance.rawTrafficSampleSeconds,attemptedAt)) continue;
         observed += 1;
         logRecovery(`traffic-peer:${local.id}`, "Peer traffic accounting recovered", { peer: local.name });
-        const action = await reconcileWireguardPolicy(router.id,local.id,client,remote);
-        if (action === "disabled") disabled += 1;
-        if (action === "reenabled") reenabled += 1;
+        accounts.add(local.parent_peer_id??local.id);
       } catch (error) {
         failed += 1;
         const signature=redactError(error);
         logFault(`traffic-peer:${local.id}`,signature,"Peer traffic accounting failed",{peer:local.name,error:signature});
+      }
+    }
+    // Apply each shared quota after charging every member in the same poll.
+    // The final sample may put an earlier device over its allowance.
+    for (const accountId of accounts) {
+      try {
+        const actions=await reconcileWireguardPolicy(router.id,accountId,client,snapshots);
+        disabled+=actions.disabled;
+        reenabled+=actions.reenabled;
+        logRecovery(`traffic-account:${accountId}`, "Account enforcement recovered", {accountId});
+      } catch (error) {
+        failed++;
+        const message=redactError(error);
+        logFault(`traffic-account:${accountId}`,message,"Account enforcement failed",{accountId,error:message});
       }
     }
     await query(`UPDATE routers SET stats_poll_status='reachable',last_stats_poll_at=$2,last_stats_success_at=$2,
@@ -95,7 +110,7 @@ async function recordObservation(peerId:string,remote:RemoteWireGuardPeer,policy
     const deltaRx = counterDelta(previousRx, remote.rxBytes);
     const deltaTx = counterDelta(previousTx, remote.txBytes);
     const reset=(previousRx!==null && previousRx>remote.rxBytes) || (previousTx!==null && previousTx>remote.txBytes);
-    await recordAccountTraffic(db,peer.router_id,peer.id,deltaRx,deltaTx,now,remote.lastHandshakeParseValid?remote.lastHandshakeAt:null,reset);
+    await recordAccountTraffic(db,peer.router_id,peer.parent_peer_id??peer.id,deltaRx,deltaTx,now,remote.lastHandshakeParseValid?remote.lastHandshakeAt:null,reset);
     await db.query("SELECT set_config('wg.policy_mirror','on',true)");
     const previousUsed = BigInt(peer.period_rx_bytes) + BigInt(peer.period_tx_bytes);
     let periodRx = BigInt(peer.period_rx_bytes);

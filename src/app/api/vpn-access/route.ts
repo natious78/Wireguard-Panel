@@ -28,7 +28,8 @@ export async function POST(req: NextRequest) {
       const token = opaqueToken();
       await withTransaction(async db => {
         await db.query(`INSERT INTO vpn_agents(router_id,public_host,token_hash) VALUES($1,$2,$3)
-          ON CONFLICT(router_id) DO UPDATE SET public_host=excluded.public_host,token_hash=excluded.token_hash,last_seen_at=NULL,last_problem=NULL`,[routerId,host,hashToken(token)]);
+          ON CONFLICT(router_id) DO UPDATE SET public_host=excluded.public_host,token_hash=excluded.token_hash,
+          last_seen_at=NULL,last_problem=NULL,connection_version=0`,[routerId,host,hashToken(token)]);
         await db.query("UPDATE vpn_grants SET state='pending' WHERE router_id=$1 AND protocol IN ('vless','vmess') AND state='active'", [routerId]);
       });
       result = {token};

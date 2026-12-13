@@ -12,6 +12,7 @@ export type WireGuardConfigInput = {
   endpointPort: number;
   persistentKeepalive: number;
   mtu?: number;
+  listenPort?: number | null;
 };
 
 export function generateWireGuardKeys(includePresharedKey = false) {
@@ -31,8 +32,9 @@ export function generateClientConfig(input: WireGuardConfigInput) {
     "[Interface]",
     `PrivateKey = ${input.privateKey}`,
     `Address = ${input.clientIp.includes("/") ? input.clientIp : `${input.clientIp}/32`}`,
-    `DNS = ${input.dns}`,
   ];
+  if (input.dns) lines.push(`DNS = ${input.dns}`);
+  if (input.listenPort) lines.push(`ListenPort = ${input.listenPort}`);
   if (input.mtu) lines.push(`MTU = ${input.mtu}`);
   lines.push(
     "",

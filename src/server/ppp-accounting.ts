@@ -8,7 +8,7 @@ import { rosBoolean } from "./routeros/normalize";
 import { reconcilePpp } from "./vpn-access";
 
 type RecordRow = Record<string,string>;
-type Grant = MeterGrant & {state:string;policy_blocked:boolean;policy_disabled:boolean;policy_error:string|null;
+type Grant = MeterGrant & {state:string;policy_blocked:boolean;policy_disabled:boolean;connection_held:boolean;policy_error:string|null;
   blocked_reason:string|null; quota_limit_bytes:string|null; accounting_started_at:Date;created_at:Date};
 export { pppSamples } from "./ppp-usage";
 
@@ -29,10 +29,12 @@ async function pollRouter(router:RouterRow) {
     for (const service of new Set(grants.map(g=>g.protocol))) bindings.set(service,await client.pppBindings(service).catch(()=>null));
     const observedAt = new Date();
     for (const grant of grants) {
-      if (grant.state !== "active" || grant.policy_disabled || grant.policy_error || grant.blocked_reason || grant.policy_blocked) reconcile.add(grant.id);
+      if (grant.state !== "active" || (grant.policy_disabled && !grant.connection_held) || grant.policy_error || grant.blocked_reason || grant.policy_blocked) reconcile.add(grant.id);
       try {
         const secret = ownedSecret(grant,secrets);
-        if (!secret || rosBoolean(secret.disabled) || !await isPppBandwidthReady(router.id,grant.request_id,grant.id)) reconcile.add(grant.id);
+        if (!secret || rosBoolean(secret.disabled)!==grant.connection_held ||
+            (grant.connection_held && !secret.comment.endsWith(":policy")) ||
+            !await isPppBandwidthReady(router.id,grant.request_id,grant.id)) reconcile.add(grant.id);
         const links = bindings.get(grant.protocol);
         if (!secret || !links || !stats) continue;
         const reading = inspectPppUsage(grant,sessions,links,counters,observedAt);

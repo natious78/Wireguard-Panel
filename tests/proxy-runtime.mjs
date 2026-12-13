@@ -12,6 +12,7 @@ import { promisify } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
 
 const exec = promisify(execFile);
+const debug = !!process.env.VPN_TEST_DEBUG;
 const token = randomBytes(32).toString("base64url");
 const aliasIps = (process.env.VPN_TEST_ALIAS_IPS ?? "").split(",").filter(Boolean);
 assert.ok(aliasIps.length === 0 || aliasIps.length === 2);
@@ -21,15 +22,31 @@ const grants = ["vless", "vmess", "vless"].map((protocol,i) => ({
   egressIp:aliasIps[i === 2 ? 1 : 0]
 }));
 let desired = grants, acknowledged = null, panelUnavailable = false;
+let connected = {}, reports = 0, admissionCapacity = 0;
+const admissions = [];
 const samples = new Map();
 const server = createServer(async (req, res) => {
-  if (req.url !== "/api/vpn-agent" || req.headers.authorization !== "Bearer " + token) {
+  if (!["/api/vpn-agent","/api/vpn-agent/admit"].includes(req.url) || req.headers.authorization !== "Bearer " + token) {
     res.writeHead(401).end();
     return;
   }
   let body = "";
   for await (const chunk of req) body += chunk;
   const report = JSON.parse(body);
+  if (req.url === "/api/vpn-agent/admit") {
+    assert.deepEqual(Object.keys(report).sort(), ["count","grantId"]);
+    assert.ok(grants.some(g=>g.id === report.grantId));
+    admissions.push(report);
+    await delay(350);
+    res.writeHead(report.count <= admissionCapacity ? 204 : 409).end();
+    return;
+  }
+  assert.equal(report.connectionVersion,1);
+  connected = report.connectedAccounts;
+  for (const [id,count] of Object.entries(connected)) {
+    assert.ok([accountA,accountB].includes(id) && Number.isInteger(count) && count>0);
+  }
+  reports++;
   assert.deepEqual(report.egressIps, aliasIps, "verified local subscriber addresses");
   assert.deepEqual(report.appliedEgress, Object.fromEntries(grants.filter(g => g.egressIp && report.applied.includes(g.id)).map(g => [g.id, g.egressIp])));
   assert.equal(report.statsVersion,1);
@@ -58,7 +75,7 @@ const done = once(agent, "exit");
 // Optional data-plane check. Only connect to a fixture bound to an address on this container.
 const originIp = process.env.VPN_TEST_ORIGIN_IP;
 const marker = randomUUID();
-let client, clientExit, origin, udpOrigin, directory;
+let client, clientExit, origin, udpOrigin, directory, caddy;
 if (originIp) {
   assert.ok(Object.values(networkInterfaces()).flat().some(address => address.address === originIp));
   origin = createServer((req, res) => {
@@ -76,18 +93,33 @@ if (originIp) {
   await once(udpOrigin, "listening");
   directory = await mkdtemp(join(tmpdir(), "wg-client-test-"));
   const path = join(directory, "client.json");
-  const inbounds = grants.map((g, i) => ({
+  if (process.env.VPN_TEST_CADDY) {
+    const config = join(directory, "Caddyfile");
+    await writeFile(config, [
+      "{", "  admin off", "  auto_https off", "}", "http://127.0.0.1:12100 {",
+      "  bind 127.0.0.1", "  reverse_proxy /vpn/vless 127.0.0.1:10086",
+      "  reverse_proxy /vpn/vmess 127.0.0.1:10087", "}"
+    ].join("\n"));
+    caddy = spawn("caddy",["run","--config",config,"--adapter","caddyfile"],{stdio:debug ? "inherit" : "ignore"});
+    await once(caddy, "spawn");
+  }
+  // The fourth client reuses account A's VLESS credential from another source.
+  const clients = [...grants, grants[0]];
+  const inbounds = clients.map((g, i) => ({
     tag:"test-"+i, protocol:"dokodemo-door", listen:"127.0.0.1", port:11100+i,
     settings:{address:process.env.VPN_TEST_ORIGIN_HOST || originIp, port:origin.address().port, network:"tcp,udp"}
   }));
-  const outbounds = grants.map((g, i) => ({
+  const outbounds = clients.map((g, i) => ({
     tag:"grant-"+i, protocol:g.protocol,
-    settings:{vnext:[{address:"127.0.0.1",port:g.protocol === "vless" ? 10086 : 10087,users:[g.protocol==="vless"?{id:g.uuid,encryption:"none"}:{id:g.uuid,security:"auto",alterId:0}]}]},
-    streamSettings:{network:"ws",wsSettings:{path:"/vpn/"+g.protocol}}
+    sendThrough:i === 3 ? "127.0.0.2" : "127.0.0.1",
+    settings:{vnext:[{address:"127.0.0.1",port:caddy ? 12100 : g.protocol === "vless" ? 10086 : 10087,users:[g.protocol==="vless"?{id:g.uuid,encryption:"none"}:{id:g.uuid,security:"auto",alterId:0}]}]},
+    streamSettings:{network:"ws",wsSettings:{path:"/vpn/"+g.protocol,headers:{
+      "X-Forwarded-For":caddy ? "192.0.2.5" : i === 3 ? "127.0.0.2" : "127.0.0.1"
+    }}}
   }));
-  const rules = grants.map((_,i)=>({type:"field",inboundTag:["test-"+i],outboundTag:"grant-"+i}));
-  await writeFile(path,JSON.stringify({log:{loglevel:"none"},inbounds,outbounds,routing:{rules}}),{mode:0o600});
-  client=spawn("xray",["run","-c",path],{stdio:"ignore"});
+  const rules = clients.map((_,i)=>({type:"field",inboundTag:["test-"+i],outboundTag:"grant-"+i}));
+  await writeFile(path,JSON.stringify({log:{loglevel:debug?"info":"none"},inbounds,outbounds,routing:{rules}}),{mode:0o600});
+  client=spawn("xray",["run","-c",path],{stdio:debug?"inherit":"ignore"});
   clientExit=once(client,"exit");
 }
 
@@ -118,6 +150,76 @@ async function check() {
       } else assert.ok(!data?.startsWith(marker), grant.protocol+" revoked credential");
     }
   }
+}
+
+async function exerciseLimits() {
+  async function waitFor(condition, message) {
+    const deadline = Date.now()+15000;
+    while (!condition() && Date.now()<deadline) await delay(100);
+    assert.ok(condition(), message);
+  }
+  async function configure(connectionLimit, checkAdmission=false) {
+    const previous = reports;
+    desired = grants.map(g=>g.accountId === accountA ? {...g, connectionLimit, checkAdmission} : g);
+    await waitFor(()=>reports>previous && acknowledged.length===grants.length, "policy acknowledged");
+    // The response to that poll can update a limit without changing any grant IDs.
+    await delay(250);
+  }
+  async function hold(index) {
+    const controller = new AbortController();
+    const response = await fetch("http://127.0.0.1:"+(11100+index)+"/hold", {
+      headers:{connection:"close"}, signal:AbortSignal.any([controller.signal,AbortSignal.timeout(90000)])
+    });
+    const reader = response.body.getReader();
+    const first = await reader.read();
+    assert.ok(!first.done && Buffer.from(first.value).toString().startsWith(marker), "live proxied stream");
+    const stream = {closed:false, stop:() => controller.abort()};
+    reader.read().then(()=>stream.closed=true, ()=>stream.closed=true);
+    return stream;
+  }
+  async function denied(index) {
+    const result = await fetch("http://127.0.0.1:"+(11100+index), {
+      headers:{connection:"close"}, signal:AbortSignal.timeout(3000)
+    }).then(r=>r.text()).catch(()=>null);
+    assert.ok(!result?.startsWith(marker), "over-limit client "+index+" reached the test origin");
+  }
+  await configure(2);
+  const [first, duplicate] = await Promise.all([hold(0), hold(0)]);
+  const vmess = await hold(1);
+  const independent = await hold(2);
+  await waitFor(()=>connected[accountA]===2 && connected[accountB]===1, "protocol/IP counts per account");
+  await denied(3);
+  await configure(1);
+  await waitFor(()=>vmess.closed && connected[accountA]===1, "newest slot closed on limit reduction");
+  assert.ok(!first.closed && !duplicate.closed && !independent.closed);
+  first.stop();
+  await denied(1);
+  duplicate.stop();
+  await waitFor(()=>!connected[accountA], "slot freed only after both source streams closed");
+  const secondSource = await hold(3);
+  await denied(0);
+  await configure(0);
+  await waitFor(()=>secondSource.closed, "zero capacity closes established streams");
+  await denied(0);
+  assert.ok(!independent.closed);
+  independent.stop();
+  assert.equal(admissions.length,0,"pure proxy account never needs per-source HTTP admission");
+  console.log("Same-source grouping, protocol slots, source changes, live reductions, zero and account isolation verified.");
+
+  admissionCapacity=1;
+  await configure(2,true);
+  const [a,b] = await Promise.all([hold(0),hold(0)]);
+  assert.deepEqual(admissions,[{grantId:grants[0].id,count:1}], "pending duplicate streams share one decision");
+  await denied(1);
+  assert.ok(admissions.slice(1).length && admissions.slice(1).every(item=>item.grantId===grants[1].id && item.count===2));
+  assert.ok(!a.closed && !b.closed);
+  await waitFor(()=>connected[accountA]===1,"denied slots excluded from counts");
+  admissionCapacity=2;
+  const c = await hold(1);
+  await waitFor(()=>connected[accountA]===2,"previously denied slot released");
+  desired = [];
+  await waitFor(()=>a.closed && b.closed && c.closed && !connected[accountA], "revocation closes mixed sessions");
+  console.log("Mixed-service admission, denial, retry and revocation verified.");
 }
 try {
   await check();
@@ -151,6 +253,7 @@ try {
   desired = [];
   await check();
   console.log("Bulk revocation confirmed for both accounts.");
+  if (origin) await exerciseLimits();
   desired = [{...grants[0],requiresPolicy:true,expiresAt:new Date(Date.now()+18000).toISOString()}];
   await check();
   await delay(Math.max(0,Date.parse(desired[0].expiresAt)-Date.now()+100));
@@ -168,6 +271,7 @@ try {
   console.log("A metered grant stopped on panel outage and recovered after contact resumed.");
 } finally {
   if (client) { client.kill(); await clientExit; }
+  if (caddy) caddy.kill();
   if (origin) origin.close();
   if (udpOrigin) udpOrigin.close();
   if (directory) await rm(directory,{recursive:true,force:true});

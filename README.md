@@ -1,6 +1,6 @@
 # WireGuard Control
 
-WireGuard Control is a self-hosted operations console for WireGuard peers on multiple MikroTik RouterOS v7 devices. It talks to RouterOS from the server, imports existing configuration without taking ownership of it, detects out-of-band changes, and provides encrypted client configuration and QR export for peers created by the application.
+WireGuard Control is a self-hosted operations console for WireGuard peers on multiple MikroTik RouterOS v7 devices. It talks to RouterOS from the server, imports existing configuration without taking ownership of it, detects out-of-band changes, and provides protected client configuration and QR export for managed peers and imported peers with restored keys.
 
 The web application is available at `http://SERVER-IP:2040`. It is also a Progressive Web App (PWA): behind HTTPS (or on `localhost`) supported browsers can install it as a standalone desktop/mobile app. The management APIs remain network-only and are never queued as offline mutations.
 
@@ -203,7 +203,17 @@ Each pool page shows total, used/imported, reserved, and available counts, a uti
 
 ## Client QR credentials
 
-Managed peers receive PNG and SVG QR codes generated on demand from the full current WireGuard configuration (`PrivateKey`, `Address`, `DNS`, `AllowedIPs`, `Endpoint`, and `PersistentKeepalive`). Private configuration values remain encrypted at rest with `APP_ENCRYPTION_KEY`; unnecessary QR image copies are not stored. A configuration hash is refreshed after relevant peer/key changes and checked before rendering. Viewing and downloading credentials use distinct permissions and audit events. Imported peers cannot receive a working client QR because RouterOS never exposes the client's private key.
+The panel renders PNG and SVG QR codes on demand from the current WireGuard configuration. It encrypts private keys and preshared keys with `APP_ENCRYPTION_KEY` and checks a configuration hash before rendering. Viewing and downloading credentials use distinct permissions and audit events. Protect every QR code like a private key.
+
+### Restore an imported peer without disconnecting it
+
+Open **Peers → select the imported peer → QR code** as an administrator. Resolve synchronization conflicts first. Choose one source and select **Restore QR code**.
+
+- **RouterOS** requests only the selected peer’s client credentials using existing API permissions. This works when [RouterOS retained the client private key](https://manual.mikrotik.com/docs/cli-reference/interface/wireguard/peers/) and permits the API account to read it.
+- **Config file** accepts the original client `.conf` file up to 16 KB. Use one IPv4 client address, one interface and one server peer. The panel verifies the client key, assigned IP and server public key. It rejects hooks, duplicate fields and multiple peers.
+- **Private key** accepts the original client private key and the original preshared key if configured. This option uses the peer’s stored network settings. Verify the endpoint, DNS and AllowedIPs before distributing the code.
+
+Restoration verifies that the private key belongs to the selected peer, then saves the configuration locally. It leaves the running RouterOS peer and keys unchanged. Use HTTPS when submitting credentials. Never enter the router interface private key.
 
 ## Expiration
 
@@ -216,6 +226,22 @@ Each subscriber has one traffic allowance, speed policy and expiration across it
 The allowance counts upload plus download. Choose a total, daily, weekly or monthly period. Set the timezone, week start and monthly reset day under **Settings**. Resetting the current period keeps lifetime traffic. Existing WireGuard totals migrate automatically. PPP and Xray begin contributing as their counters become available.
 
 The panel suspends the account's services when its allowance is exhausted or its expiration passes. Enforcement follows statistics polling and agent check-ins, so traffic can overshoot between observations. See the [VPN access guide](docs/VPN_ACCESS.md) for per-protocol requirements, accounting coverage, speed queues and upgrades.
+
+## Shared connection limits
+
+Open an account in **VPN access** and set **Simultaneous users** from 1 to 1,000. The default is **1** across all services. For two WireGuard devices, set the limit to 2 and issue a second key and address. Each enabled key with a handshake inside the configured online window occupies one slot. After a device disconnects, that slot can remain occupied until the window expires.
+
+For L2TP, SSTP and OpenVPN, issue a separate login per device. Use a [RouterOS PPP profile](https://manual.mikrotik.com/docs/authentication-authorization-accounting/ppp-aaa/) with `only-one=yes` and an address pool. The worker checks active PPP sessions every five seconds. At capacity it temporarily disables idle managed logins. If connections race, it checks ownership and disconnects the newest excess PPP sessions. Detection follows router polling and proxy check-ins, so brief overlap is possible.
+
+Before upgrading, back up PostgreSQL and the encryption key. Update the panel and worker together. The multi-device migration changes PPP uniqueness constraints, so older panel versions cannot provision new services against the upgraded schema.
+
+## VLESS and VMess connection limits
+
+Upgrade the [companion container](docs/VPN_ACCESS.md#install-the-vless-and-vmess-container) alongside the panel. Keep the existing pairing token, WebSocket paths and links. On the shared RouterOS veth, Caddy should proxy `/vpn/vless` to `127.0.0.1:10086` and `/vpn/vmess` to `127.0.0.1:10087`. The companion uses private Unix sockets to reach Xray. Keep the loopback listeners and Xray management API private.
+
+The companion counts one live connection per **account, protocol and client IP**. Several simultaneous VLESS streams from one IP occupy one slot. VMess from that same IP occupies a second slot. Devices behind the same NAT using one protocol share a slot. Changing networks can temporarily consume two slots until the old connection closes. On a limit reduction, the companion closes the newest excess slots first.
+
+Use Caddy's default `X-Forwarded-For` handling with clients connecting directly to Caddy. The companion trusts the last address provided by this loopback proxy. An upstream CDN or another proxy may collapse many users onto one IP. Missing or invalid addresses and WebSocket early data in `Sec-WebSocket-Protocol` are rejected. Only connection counts go to the panel. Mixed-service accounts also require the panel to approve each new proxy slot. A failed admission check blocks that slot.
 
 ## Security notes
 
@@ -333,7 +359,7 @@ For UI development without a real router, explicitly set `DEMO_MODE=true`, start
 
 **Imported peer has no QR/config**
 
-- This is intentional. RouterOS does not provide the remote client's private key. Only peers whose client key material was generated and encrypted by this application can be regenerated/exported.
+- Follow [Restore an imported peer without disconnecting it](#restore-an-imported-peer-without-disconnecting-it). A public key alone cannot recreate a client private key. If no copy remains, deliberately rotating the keys requires updating the client and disrupts its existing connection.
 
 **Synchronization conflict**
 

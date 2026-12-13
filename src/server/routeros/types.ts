@@ -131,6 +131,7 @@ export interface RouterOsClient {
   getClock(): Promise<RouterClock>;
   getInterfaces(): Promise<RemoteWireGuardInterface[]>;
   getPeers(): Promise<RemoteWireGuardPeer[]>;
+  readPeerClient(publicKey: string): Promise<Record<string,string>[]>;
   getAddresses(): Promise<RemoteAddress[]>;
   getRoutes(): Promise<RemoteRoute[]>;
   getNatRules(): Promise<RemoteNatRule[]>;

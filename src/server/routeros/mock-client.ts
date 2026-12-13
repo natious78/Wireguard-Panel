@@ -11,9 +11,12 @@ export function setMockPeerTraffic(id:string,rxBytes:bigint,txBytes:bigint,lastH
 const pppSecrets: Record<string,string>[] = [];
 const bindings: Record<string,string>[] = [];
 export class MockRouterOsClient implements RouterOsClient{
+ async readPeerClient(publicKey:string):Promise<Record<string,string>[]> {
+   return peers.filter(p=>p.publicKey===publicKey).map(p=>({".id":p.id,interface:p.interfaceName,"public-key":p.publicKey,"allowed-address":p.allowedAddress}));
+ }
  async pppServerSettings(){return [{enabled:"yes"}];}
  async pppProfiles(){return ["default-encryption"];}
- async pppShapingProfiles(){return [{name:"default-encryption","only-one":"yes","rate-limit":""}];}
+ async pppShapingProfiles():Promise<Record<string,string>[]>{return [{name:"default-encryption","only-one":"yes","rate-limit":""}];}
  async pppBindings(service:PppService){return bindings.filter(item=>item.service===service).map(item=>({...item}));}
  async createPppBinding(service:PppService,input:{name:string;user:string;comment:string}){bindings.push({".id":"*"+randomUUID().slice(0,8),service,...input});}
  async deletePppBinding(service:PppService,id:string){const index=bindings.findIndex(item=>item.service===service&&item[".id"]===id);if(index>=0)bindings.splice(index,1);}

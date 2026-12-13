@@ -1,6 +1,7 @@
 import type { PppSecret, PppService } from "@/lib/vpn-protocols";
 import { normalizeInterface, normalizePeer, rosBoolean, versionSupportsWireGuard } from "./normalize";
 import { unsupportedQueueOptions } from "./simple-queue";
+import { wireguardInterfaceFields,wireguardPeerFields,wireguardRestoreFields } from "./wireguard-fields";
 import type {
   CreateRemoteInterface,
   CreateRemotePeer,
@@ -75,7 +76,7 @@ export class RestRouterOsClient implements RouterOsClient {
     return Array.isArray(rows)?rows:[rows];
   }
   async pppProfiles(){return (await this.request<Record<string,string>[]>("ppp/profile?.proplist=name")).map(r=>r.name);}
-  pppShapingProfiles() { return this.request<Record<string,string>[]>("ppp/profile?.proplist=name,only-one,rate-limit"); }
+  pppShapingProfiles() { return this.request<Record<string,string>[]>("ppp/profile?.proplist=name,only-one,rate-limit,remote-address"); }
   pppBindings(service: PppService) {
     return this.request<Record<string,string>[]>("interface/" + service + "-server?.proplist=.id,name,user,comment,dynamic,running,disabled");
   }
@@ -94,7 +95,7 @@ export class RestRouterOsClient implements RouterOsClient {
   }
   async setPppSecretPolicy(id:string,disabled:boolean,comment:string) { await this.request("ppp/secret/"+encodeURIComponent(id),{method:"PATCH",body:JSON.stringify({disabled:disabled?"yes":"no",comment})}); }
   getInterfaceCounters() { return this.request<Record<string,string>[]>("interface/print",{method:"POST",body:JSON.stringify({stats:"",".proplist":[".id","name","type","rx-byte","tx-byte"]})}); }
-  listPppSessions() { return this.request<Record<string,string>[]>("ppp/active?.proplist=.id,name,service,session-id,uptime"); }
+  listPppSessions() { return this.request<Record<string,string>[]>("ppp/active?.proplist=.id,name,service,session-id,uptime,radius"); }
   async disconnectPppSession(id: string) { await this.request("ppp/active/" + encodeURIComponent(id), {method:"DELETE"}); }
   async deletePppSecret(id: string) { await this.request("ppp/secret/" + encodeURIComponent(id), {method:"DELETE"}); }
   async testConnection(): Promise<RouterFacts> {
@@ -122,11 +123,16 @@ export class RestRouterOsClient implements RouterOsClient {
   }
 
   async getInterfaces(): Promise<RemoteWireGuardInterface[]> {
-    return (await this.request<Record<string, unknown>[]>("interface/wireguard")).map(normalizeInterface);
+    return (await this.request<Record<string, unknown>[]>("interface/wireguard?.proplist="+wireguardInterfaceFields)).map(normalizeInterface);
   }
   async getPeers(): Promise<RemoteWireGuardPeer[]> {
     const observedAt=new Date();
-    return (await this.request<Record<string, unknown>[]>("interface/wireguard/peers")).map(row=>normalizePeer(row,observedAt));
+    return (await this.request<Record<string, unknown>[]>("interface/wireguard/peers?.proplist="+wireguardPeerFields)).map(row=>normalizePeer(row,observedAt));
+  }
+  readPeerClient(publicKey:string) {
+    return this.request<Record<string,string>[]>("interface/wireguard/peers/print",{
+      method:"POST",body:JSON.stringify({".proplist":wireguardRestoreFields,".query":["public-key="+publicKey]}),
+    });
   }
   async getAddresses(): Promise<RemoteAddress[]> {
     return (await this.request<Record<string, unknown>[]>("ip/address")).map((row) => ({

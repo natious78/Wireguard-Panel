@@ -73,7 +73,8 @@ export async function getEffectivePeerBandwidth(peerId: string, db?: PoolClient)
       r.default_bandwidth_mode router_bandwidth_mode,r.default_download_bps router_download_bps,
       r.default_upload_bps router_upload_bps,pp.bandwidth_profile_id peer_profile_bandwidth_id
      FROM peers p JOIN routers r ON r.id=p.router_id
-     LEFT JOIN peer_profiles pp ON pp.id=p.profile_id WHERE p.id=$1`,
+     LEFT JOIN peer_profiles pp ON pp.id=p.profile_id
+     WHERE p.id=(SELECT coalesce(parent_peer_id,id) FROM peers WHERE id=$1)`,
     [peerId],
   );
   const peer = result.rows[0];
@@ -120,11 +121,11 @@ export async function applyPeerBandwidth(peerId: string) {
   if (!peer.client_ip) throw new Error("A client IP is required before bandwidth shaping can be configured.");
   const policy = await getEffectivePeerBandwidth(peerId);
   const {accountNeedsCap, getFairSharing, isWireGuardBandwidthReady, reconcileFairSharing} = await import("./fair-sharing");
-  const capped = await accountNeedsCap(peer.router_id,peerId);
+  const capped = await accountNeedsCap(peer.router_id,peer.account_id);
   await reconcileFairSharing(peer.router_id);
   const cfg = await getFairSharing(peer.router_id);
   if (cfg.lastError) throw new BandwidthConflictError(cfg.lastError);
-  if (capped && !await isWireGuardBandwidthReady(peer.router_id,peerId,peer.client_ip))
+  if (capped && !await isWireGuardBandwidthReady(peer.router_id,peer.account_id,peer.client_ip))
     throw new BandwidthConflictError("RouterOS has not confirmed the WireGuard address in its account queue.");
   const state = capped ? "synced" as const : "not_configured" as const;
   await query("UPDATE peers SET bandwidth_sync_state=$2,bandwidth_source=$3 WHERE id=$1",[peerId,state,policy.source]);
@@ -261,8 +262,8 @@ export async function observeAllBandwidth() {
     let client:RouterOsClient|undefined;
     try{
       const router=await getRouter(routerRow.id);client=clientForRouter(router);
-      const [queues,queueTrees,mangleRules,filterRules,peers]=await Promise.all([client.getSimpleQueues(),client.getQueueTrees(),client.getMangleRules(),client.getFilterRules(),query<{id:string;router_id:string;name:string;client_ip:string|null}>(
-        "SELECT id,router_id,name,host(client_ip::inet) client_ip FROM peers WHERE router_id=$1 AND lifecycle_status IN ('active','needs_reconciliation') AND client_ip IS NOT NULL ORDER BY id",[router.id])]);
+      const [queues,queueTrees,mangleRules,filterRules,peers]=await Promise.all([client.getSimpleQueues(),client.getQueueTrees(),client.getMangleRules(),client.getFilterRules(),query<QueuePeer>(
+        "SELECT id,coalesce(parent_peer_id,id) account_id,router_id,name,host(client_ip::inet) client_ip FROM peers WHERE router_id=$1 AND lifecycle_status IN ('active','needs_reconciliation') AND client_ip IS NOT NULL ORDER BY id",[router.id])]);
       for(const peer of peers.rows){
         try{const result=await observePeerWithQueues(peer,await getEffectivePeerBandwidth(peer.id),queues,queueTrees,mangleRules,filterRules);totals.peers+=1;if(result.state!=="synced")totals.drifts+=1}
         catch{totals.failed+=1}
@@ -275,11 +276,12 @@ export async function observeAllBandwidth() {
   return totals;
 }
 
-async function observePeerWithQueues(peer:{id:string;router_id:string;name:string;client_ip:string|null},policy:EffectiveBandwidthPolicy,queues:RemoteSimpleQueue[],queueTrees:RemoteQueueTree[]=[],mangleRules:RemoteMangleRule[]=[],filterRules:RemoteFilterRule[]=[]){
+type QueuePeer = {id:string;account_id:string;router_id:string;name:string;client_ip:string|null};
+async function observePeerWithQueues(peer:QueuePeer,policy:EffectiveBandwidthPolicy,queues:RemoteSimpleQueue[],queueTrees:RemoteQueueTree[]=[],mangleRules:RemoteMangleRule[]=[],filterRules:RemoteFilterRule[]=[]){
   if(!peer.client_ip)return{state:"not_configured" as const,policy,desired:null,owned:[],conflicts:[]};
   const {accountNeedsCap} = await import("./fair-sharing");
-  if (await accountNeedsCap(peer.router_id,peer.id)) {
-    const marker = `wg-control:fair:${peer.router_id}:cap-${peer.id}`;
+  if (await accountNeedsCap(peer.router_id,peer.account_id)) {
+    const marker = `wg-control:fair:${peer.router_id}:cap-${peer.account_id}`;
     const owned = queues.filter(queue=>queue.comment === marker);
     const journal = (await query<{intended:Record<string,string>}>("SELECT intended FROM router_fair_queue_journals WHERE router_id=$1",[peer.router_id])).rows[0];
     const {queueSignature} = await import("./fair-queues");
@@ -308,7 +310,7 @@ async function observePeerWithQueues(peer:{id:string;router_id:string;name:strin
 }
 
 async function loadPeer(peerId: string) {
-  const result = await query<{ id: string; router_id: string; name: string; client_ip: string | null }>("SELECT id,router_id,name,host(client_ip::inet) client_ip FROM peers WHERE id=$1", [peerId]);
+  const result = await query<QueuePeer>("SELECT id,coalesce(parent_peer_id,id) account_id,router_id,name,host(client_ip::inet) client_ip FROM peers WHERE id=$1", [peerId]);
   const peer = result.rows[0];
   if (!peer) throw new Error("Peer not found.");
   return peer;

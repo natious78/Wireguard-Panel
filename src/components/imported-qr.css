@@ -1,0 +1,36 @@
+.imported-qr, .imported-qr fieldset, .imported-qr label {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+  gap: 12px;
+  text-align: start;
+}
+.imported-qr { width: 100%; max-width: 36rem; }
+.imported-qr fieldset { margin: 0; padding: 0; border: 0; }
+.imported-qr label, .imported-qr legend { font-size: .875rem; font-weight: 600; gap: 6px; }
+.imported-qr legend { margin-bottom: 8px; padding: 0; }
+.imported-qr p { color: var(--text); font-size: .875rem; line-height: 1.55; margin: 0; }
+.imported-qr fieldset p { color: var(--muted); }
+.imported-qr p[role="alert"] { color: var(--danger); background: var(--danger-soft); border-radius: 8px; padding: 12px; }
+.imported-qr .field { font-size: 1rem; font-weight: 400; min-width: 0; }
+.imported-qr-methods { display: flex; flex-wrap: wrap; gap: 8px; }
+.imported-qr-methods label { flex: 1 1 7.6rem; position: relative; }
+.imported-qr-methods input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
+.imported-qr-methods span {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 6px;
+  min-height: 44px;
+  padding: 6px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: var(--text);
+}
+.imported-qr-methods input:hover + span { border-color: var(--primary); }
+.imported-qr-methods input:focus-visible + span { outline: 2px solid var(--primary); outline-offset: 2px; }
+.imported-qr-methods input:checked + span { background: var(--primary-soft); border-color: var(--primary); color: var(--primary); }
+.imported-qr-methods input:disabled { cursor: wait; }
+@media (prefers-reduced-motion: reduce) {
+  .imported-qr .spin { animation: none; }
+}

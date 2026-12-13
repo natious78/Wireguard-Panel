@@ -13,6 +13,7 @@ export type AccountRecord = {
   last_activity_at:Date|null; accounting_started_at:Date; unmeasured_protocols:string[]; stale_protocols:string[];
   partial_protocols:string[]; last_coverage_gap_at:Date|null;
   enforcement_pending:boolean; enforcement_errors:string[]; bandwidth_verified_at:Date|null; bandwidth_error:string|null;
+  connection_limit:number;
   bandwidth_mode: "default" | "unlimited" | "custom"; download_limit_bps: string | null; upload_limit_bps: string | null;
 };
 const accountRows = `SELECT a.id,a.router_id,a.name,a.peer_id,a.protocols,r.name AS router,
@@ -20,7 +21,7 @@ const accountRows = `SELECT a.id,a.router_id,a.name,a.peer_id,a.protocols,r.name
     s.quota_limit_bytes,s.quota_period,s.quota_period_ends_at,s.last_usage_poll_at,
     s.last_activity_at,s.accounting_started_at,s.unmeasured_protocols,s.stale_protocols,
     s.partial_protocols,s.last_coverage_gap_at,s.enforcement_pending,s.enforcement_errors,s.bandwidth_verified_at,s.bandwidth_error,
-    s.bandwidth_mode,s.download_limit_bps,s.upload_limit_bps,s.period_rx_bytes,s.period_tx_bytes,
+    s.connection_limit,s.bandwidth_mode,s.download_limit_bps,s.upload_limit_bps,s.period_rx_bytes,s.period_tx_bytes,
     s.lifetime_rx_bytes,s.lifetime_tx_bytes,
     (s.period_rx_bytes::numeric+s.period_tx_bytes) AS used,
     (s.lifetime_rx_bytes::numeric+s.lifetime_tx_bytes) AS lifetime

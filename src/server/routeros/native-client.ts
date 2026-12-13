@@ -3,6 +3,7 @@ import net from "node:net";
 import tls from "node:tls";
 import { normalizeInterface, normalizePeer, rosBoolean, versionSupportsWireGuard } from "./normalize";
 import { unsupportedQueueOptions } from "./simple-queue";
+import { wireguardInterfaceFields,wireguardPeerFields,wireguardRestoreFields } from "./wireguard-fields";
 import type {
   CreateRemoteInterface,
   CreateRemotePeer,
@@ -31,11 +32,11 @@ type Socket = net.Socket | tls.TLSSocket;
 export class NativeRouterOsClient implements RouterOsClient {
   constructor(private readonly options: RouterConnectionOptions) {}
 
-  private async command(path: string, attributes: Record<string, string | number | boolean | undefined> = {}) {
+  private async command(path: string, attributes: Record<string, string | number | boolean | undefined> = {}, filters:string[] = []) {
     const socket = await connect(this.options);
     try {
       await exchange(socket, ["/login", `=name=${this.options.username}`, `=password=${this.options.password}`], this.options.timeoutMs);
-      return await exchange(socket, [path, ...attributeWords(attributes)], this.options.timeoutMs);
+      return await exchange(socket, [path, ...attributeWords(attributes), ...filters], this.options.timeoutMs);
     } finally {
       socket.destroy();
     }
@@ -43,7 +44,7 @@ export class NativeRouterOsClient implements RouterOsClient {
 
   pppServerSettings(service: PppService) {return this.command("/interface/"+service+"-server/server/print",{".proplist":"enabled,disabled"});}
   async pppProfiles(){return (await this.command("/ppp/profile/print",{".proplist":"name"})).map(r=>r.name);}
-  pppShapingProfiles() { return this.command("/ppp/profile/print", {".proplist":"name,only-one,rate-limit"}); }
+  pppShapingProfiles() { return this.command("/ppp/profile/print", {".proplist":"name,only-one,rate-limit,remote-address"}); }
   pppBindings(service: PppService) {
     return this.command("/interface/" + service + "-server/print", {".proplist":".id,name,user,comment,dynamic,running,disabled"});
   }
@@ -58,7 +59,7 @@ export class NativeRouterOsClient implements RouterOsClient {
   async createPppSecret(input: PppSecret) { await this.command("/ppp/secret/add", input); }
   async setPppSecretPolicy(id:string,disabled:boolean,comment:string) { await this.command("/ppp/secret/set",{".id":id,disabled,comment}); }
   getInterfaceCounters() { return this.command("/interface/print",{stats:"",".proplist":".id,name,type,rx-byte,tx-byte"}); }
-  listPppSessions() { return this.command("/ppp/active/print", {".proplist": ".id,name,service,session-id,uptime"}); }
+  listPppSessions() { return this.command("/ppp/active/print", {".proplist": ".id,name,service,session-id,uptime,radius"}); }
   async disconnectPppSession(id: string) { await this.command("/ppp/active/remove", {".id": id}); }
   async deletePppSecret(id: string) { await this.command("/ppp/secret/remove", {".id": id}); }
   async testConnection(): Promise<RouterFacts> {
@@ -85,8 +86,11 @@ export class NativeRouterOsClient implements RouterOsClient {
     return {date:row.date??"",time:row.time??"",timeZoneName:row["time-zone-name"]??null};
   }
 
-  async getInterfaces(): Promise<RemoteWireGuardInterface[]> { return (await this.command("/interface/wireguard/print")).map(normalizeInterface); }
-  async getPeers(): Promise<RemoteWireGuardPeer[]> { const observedAt=new Date();return (await this.command("/interface/wireguard/peers/print")).map(row=>normalizePeer(row,observedAt)); }
+  async getInterfaces(): Promise<RemoteWireGuardInterface[]> { return (await this.command("/interface/wireguard/print",{".proplist":wireguardInterfaceFields})).map(normalizeInterface); }
+  async getPeers(): Promise<RemoteWireGuardPeer[]> { const observedAt=new Date();return (await this.command("/interface/wireguard/peers/print",{".proplist":wireguardPeerFields})).map(row=>normalizePeer(row,observedAt)); }
+  readPeerClient(publicKey:string) {
+    return this.command("/interface/wireguard/peers/print",{".proplist":wireguardRestoreFields},["?public-key="+publicKey]);
+  }
   async getAddresses(): Promise<RemoteAddress[]> {
     return (await this.command("/ip/address/print")).map((row) => ({
       id: row[".id"] ?? "", interfaceName: row.interface ?? "", address: row.address ?? "", disabled: rosBoolean(row.disabled),

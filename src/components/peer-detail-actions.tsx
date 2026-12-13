@@ -14,7 +14,7 @@ type RouterOption={id:string;name:string};
 type InterfaceOption={id:string;name:string;routerId:string;routerName:string};
 type PoolOption={id:string;name:string;routerId:string;interfaceId:string;startIp:string;endIp:string;enabled:boolean};
 type Peer = {
-  id:string;routerId:string;routerName:string;interfaceId:string;interfaceName:string;poolId:string;clientIp:string;name:string;description:string;allowedAddress:string;clientAllowedIps:string;dnsServer:string;
+  id:string;accountId:string;routerId:string;routerName:string;interfaceId:string;interfaceName:string;poolId:string;clientIp:string;name:string;description:string;allowedAddress:string;clientAllowedIps:string;dnsServer:string;
   persistentKeepalive:number;mtu:number;expiresAt:string|null;endpointOverride:string;endpointPortOverride:number|null;
   disabled:boolean;disabledReason:"manual"|"expired"|"quota"|null;managed:boolean;
   quotaLimitBytes:string|null;quotaPeriod:QuotaPeriod|null;periodUsageBytes:string;quotaReachedAt:string|null;quotaBypassUntil:string|null;
@@ -50,9 +50,9 @@ export function PeerDetailActions({peer,routers,interfaces,pools}:{peer:Peer;rou
         <button className="button" onClick={reveal} disabled={!!busy}>{busy==="config"?<LoaderCircle className="spin"/>:<Clipboard/>}View config</button>
       </>}
       {peer.disabled && (peer.disabledReason==="quota" || peer.disabledReason==="expired")
-        ? <Link className="button" href={`/vpn-access/${peer.routerId}/${peer.id}`}>Manage account policy</Link>
+        ? <Link className="button" href={`/vpn-access/${peer.routerId}/${peer.accountId}`}>Manage account policy</Link>
         : <button className="button" onClick={()=>peer.disabled?action("enable"):setPending("disable")} disabled={!!busy}>{peer.disabled?<Power/>:<PowerOff/>}{peer.disabled?"Enable":"Disable"}</button>}
-      <button className="button" onClick={()=>setEdit(true)}><Edit3/>Edit</button>
+      {peer.id===peer.accountId&&<button className="button" onClick={()=>setEdit(true)}><Edit3/>Edit</button>}
       {peer.managed&&<button className="button" onClick={()=>setPending("regenerate")}><KeyRound/>Rotate WireGuard keys</button>}
     </div><div className="peer-danger-actions"><span>Danger zone</span><button className="button button-danger" onClick={()=>setPending("delete")} disabled={!!busy}>{busy==="delete"?<LoaderCircle className="spin"/>:<Trash2/>}Delete peer</button></div></div>
     {error&&<div className="form-message form-message-error" role="alert" style={{marginTop:10}}>{error}</div>}
@@ -89,7 +89,7 @@ function PeerEditDialog({peer,routers,interfaces,pools,close}:{peer:Peer;routers
       <Form label="Name" name="name" value={peer.name}/><Form label="Client IP" name="clientIp" value={peer.clientIp} mono/>
       <div className="form-group span-2"><label className="label" htmlFor="peer-edit-allowedAddress">RouterOS allowed address</label><input id="peer-edit-allowedAddress" className="field mono" name="allowedAddress" defaultValue={peer.allowedAddress}/></div>
       <div className="form-group span-2"><label className="label" htmlFor="peer-edit-description">Comment <span className="hint">(optional)</span></label><textarea id="peer-edit-description" className="field" name="description" defaultValue={peer.description} maxLength={500} rows={2}/><div className="hint">Stored locally and synchronized to the MikroTik peer comment.</div></div>
-      <Link href={`/vpn-access/${peer.routerId}/${peer.id}`} className="account-back span-2">Manage traffic, speed limits and expiration on the subscriber account</Link>
+      <Link href={`/vpn-access/${peer.routerId}/${peer.accountId}`} className="account-back span-2">Manage traffic, speed limits and expiration on the subscriber account</Link>
     </div><details className="advanced-settings"><summary><span><strong>Advanced settings</strong><small>Client routing, DNS, endpoint, MTU, and keepalive</small></span></summary><div className="form-grid advanced-settings-body"><Form label="Client AllowedIPs" name="clientAllowedIps" value={peer.clientAllowedIps} mono/><Form label="DNS server" name="dnsServer" value={peer.dnsServer}/><Form label="Keepalive" name="persistentKeepalive" value={String(peer.persistentKeepalive)} type="number"/><Form label="MTU" name="mtu" value={String(peer.mtu)} type="number"/><Form label="Endpoint override" name="endpointOverride" value={peer.endpointOverride}/><Form label="Endpoint port override" name="endpointPortOverride" value={peer.endpointPortOverride?.toString()||""} type="number"/></div></details>{error&&<div className="form-message form-message-error" role="alert">{error}</div>}</div><footer className="dialog-footer"><button type="button" className="button" onClick={close}>Cancel</button><button className="button button-primary" disabled={loading}>{loading?<LoaderCircle className="spin"/>:<Edit3/>}Save changes</button></footer>
   </form></section></div>{pendingSave&&<ConfirmationDialog title="Change this peer's client IP?" description={`${peer.clientIp} will be released only after MikroTik accepts the new address and verification succeeds.`} details={<p>The generated configuration and QR code will be updated. Existing clients using the old address must download or scan the new configuration.</p>} confirmLabel="Change client IP" tone="warning" loading={loading} error={error} onCancel={()=>{setPendingSave(null);setError("")}} onConfirm={()=>save(pendingSave)}/>}</>;
 }

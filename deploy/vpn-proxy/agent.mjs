@@ -9,7 +9,8 @@ import {networkInterfaces, tmpdir} from "node:os";
 import {join} from "node:path";
 import {setTimeout as delay} from "node:timers/promises";
 import {promisify} from "node:util";
-import {boundEgress, configuredEgress, coreConfig, email, inbound, protocols, routing, validateGrants} from "./config.mjs";
+import {boundEgress, configuredEgress, coreConfig, inbound, protocols, routing, validateGrants} from "./config.mjs";
+import {startGateway} from "./gateway.mjs";
 
 const exec = promisify(execFile);
 const panel = new URL("/api/vpn-agent", process.env.PANEL_URL);
@@ -21,6 +22,8 @@ const nominated = configuredEgress(process.env.FAIR_EGRESS_IPS);
 const dir = await mkdtemp(join(tmpdir(), "wg-proxy-"));
 const config = join(dir, "config.json");
 const journal = await usageJournal(process.env.VPN_STATS_FILE || join(homedir(),".wg-vpn-usage.json"));
+const gateway = await startGateway(dir, checkAdmission);
+const policyRequired = grant => grant.requiresPolicy || grant.connectionLimit != null;
 let epoch;
 const api = "--server=127.0.0.1:10085";
 let applied = new Map();
@@ -44,13 +47,14 @@ function shutdown() {
 async function startCore() {
   stageCode = "core";
   stage = "Starting Xray. Check whether another companion is using the loopback ports.";
-  await writeFile(config, JSON.stringify(coreConfig(nominated)), {mode:0o600});
+  await writeFile(config, JSON.stringify(coreConfig(nominated, dir)), {mode:0o600});
   const core = spawn("xray", ["run","-c",config], {stdio:["ignore","ignore","inherit"]});
   child = core;
   epoch = randomUUID();
   const onStop = () => {
     if (child === core) {
       child = undefined;
+      gateway.reset();
       applied.clear();
       pastOwners.clear();
     }
@@ -107,6 +111,7 @@ async function synchronize(grants) {
     a.accountId !== b.accountId || a.egressIp !== b.egressIp;
   const removed = [...applied.keys()].some(id => !desired.has(id));
   if (!removed && applied.size === desired.size && grants.every(g => !hasChanged(g, applied.get(g.id)))) {
+    gateway.apply(grants);
     applied = desired;
     return;
   }
@@ -128,10 +133,11 @@ async function synchronize(grants) {
       if (!adding.length) continue;
       stageCode = "credentials";
       stage = "Xray did not confirm " + protocol.toUpperCase() + " credential creation.";
-      const stdout = await sendConfig("adu", {inbounds:[inbound(protocol, adding)]});
+      const stdout = await sendConfig("adu", {inbounds:[inbound(protocol, dir, adding)]});
       if (!stdout.includes("Added " + adding.length + " user(s) in total.")) throw Error();
     }
     if (!child || child !== core) throw Error();
+    gateway.apply(grants);
     applied = desired;
     for (const grant of grants) if (grant.egressIp) pastOwners.set(grant.egressIp, grant.accountId);
   } catch (error) {
@@ -142,7 +148,18 @@ async function synchronize(grants) {
 
 function request(body) {
   return fetch(panel, {method:"POST", redirect:"error", signal:AbortSignal.any([shutdownSignal.signal,AbortSignal.timeout(8000)]),
-    headers:{authorization:"Bearer "+token, "content-type":"application/json"}, body:JSON.stringify(body)});
+    headers:{authorization:"Bearer "+token, "content-type":"application/json"},
+    body:JSON.stringify(Array.isArray(body) ? body : {...body, ...gateway.report()})});
+}
+
+async function checkAdmission(grantId, count, signal) {
+  const response = await fetch(new URL("/api/vpn-agent/admit", panel), {
+    method:"POST", redirect:"error", signal:AbortSignal.any([signal, shutdownSignal.signal, AbortSignal.timeout(5000)]),
+    headers:{authorization:"Bearer "+token, "content-type":"application/json"},
+    body:JSON.stringify({grantId,count})
+  });
+  await response.body?.cancel();
+  return response.ok;
 }
 
 async function poll() {
@@ -164,7 +181,7 @@ async function poll() {
   stage = "Could not read Xray traffic statistics.";
   try { await collectUsage(); }
   catch (error) {
-    if ([...applied.values()].some(g => g.requiresPolicy)) await stopCore();
+    if ([...applied.values()].some(policyRequired)) await stopCore();
     await request({applied:[...applied.keys()],egressIps,statsVersion:0,usage:journal.batch(),moreUsage:journal.moreUsage,problem:"statistics"}).catch(()=>{});
     throw error;
   }
@@ -209,7 +226,7 @@ try {
     try { await poll(); }
     catch {
       if (stageCode) reportProblem = stageCode;
-      if ([...applied.values()].some(g => g.requiresPolicy)) await stopCore();
+      if (stageCode === "configuration" || [...applied.values()].some(policyRequired)) await stopCore();
       await journal.save();
       if (!stopping && lastProblem !== stage) console.error(stage);
       lastProblem = stage;
@@ -219,6 +236,7 @@ try {
     if (!stopping) await delay(Math.max(0,Math.min(5000,nextExpiry-Date.now())),undefined,{signal:shutdownSignal.signal}).catch(()=>{});
   }
 } finally {
+  gateway.stop();
   await stopCore();
   await rm(dir, {recursive:true, force:true});
 }

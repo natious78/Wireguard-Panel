@@ -8,6 +8,7 @@ import { createPeer, deletePeer } from "@/server/peer-service";
 import { createPool, deletePool } from "@/server/pool-service";
 import { generateWireGuardKeys } from "@/server/wireguard";
 import { editAccountPolicy } from "@/server/account-policy";
+import { pollPppConnections } from "@/server/ppp-connections";
 
 describe.skipIf(process.env.FAIR_INTEGRATION !== "true")("account sharing with PostgreSQL and RouterOS adapter", () => {
   let routerId:string;
@@ -144,6 +145,18 @@ describe.skipIf(process.env.FAIR_INTEGRATION !== "true")("account sharing with P
     expect(accountA?.target).toContain(live.get(a));
     expect(accountA?.target).toContain("wg-ppp-");
     expect(accountA?.maxLimit).toBe("0/0");
+    const binding=async()=>(await ros.pppBindings("sstp")).find(row=>row.comment.includes(routerId));
+    const original=await binding();
+    expect(original).toBeDefined();
+    for (const n of [1,0]) {
+      await query(`UPDATE vpn_account_policies SET proxy_connections=$3,proxy_observed_at=now()
+        WHERE router_id=$1 AND account_id=$2`,[routerId,a,n]);
+      expect((await pollPppConnections(routerId)).failed).toBe(0);
+      expect((await ros.listPppSecrets()).find(s=>s.name===original?.user)?.disabled).toBe(String(n===1));
+      await reconcileFairSharing(routerId);
+      expect(await binding()).toEqual(original);
+      expect((await ros.getSimpleQueues()).find(q=>q.comment.endsWith(a))?.target).toBe(accountA?.target);
+    }
     // A device which lost its alias cannot silently inherit another subscriber's address.
     expect((await assign([a],[])).get(a)).toBeNull();
     // The companion removed A; C must still wait for A's queue to be removed then its own queue verified.
